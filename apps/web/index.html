@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Aethroxis Brain</title>
+<link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+<div class="app">
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="logo">A</div>
+      <div>
+        <h1>Aethroxis Brain</h1>
+        <p>private-data reasoning engine</p>
+      </div>
+    </div>
+
+    <button id="new-chat" class="btn primary wide">+ New chat</button>
+
+    <section class="panel">
+      <h2>Knowledge domain</h2>
+      <div id="domains" class="domains"></div>
+    </section>
+
+    <section class="panel">
+      <h2>Add knowledge</h2>
+      <form id="upload-form">
+        <select id="upload-domain">
+          <option value="coding">coding</option>
+          <option value="code_editing">code_editing</option>
+          <option value="cybersecurity">cybersecurity</option>
+        </select>
+        <input type="file" id="upload-file" accept=".txt,.md,.pdf,.json,.jsonl,.csv,.py,.js,.ts,.java,.cpp,.rs,.go,.sql" />
+        <button class="btn wide" type="submit">Upload &amp; index</button>
+      </form>
+      <p id="upload-status" class="status"></p>
+    </section>
+
+    <section class="panel grow">
+      <h2>Conversations</h2>
+      <ul id="conversations" class="conversations"></ul>
+    </section>
+
+    <div class="health">
+      <span id="health-dot" class="dot"></span>
+      <span id="health-text">checking…</span>
+    </div>
+  </aside>
+
+  <main class="main">
+    <header class="topbar">
+      <div>
+        <strong id="domain-label">general</strong>
+        <span id="model-label" class="muted"></span>
+      </div>
+      <div class="badges">
+        <span id="embedder-badge" class="badge">embedder: …</span>
+        <span id="retrieval-badge" class="badge hidden">retrieved</span>
+      </div>
+    </header>
+
+    <div id="messages" class="messages">
+      <div class="welcome">
+        <h2>Ask your own data.</h2>
+        <p>Answers are grounded in your private domains and cite the exact source.
+           Hindi and English are both supported.</p>
+        <div class="suggestions">
+          <button class="chip" data-q="Explain the difference between authentication and authorization.">auth vs authorization</button>
+          <button class="chip" data-q="इस कोड में क्या गलती है?">हिंदी में पूछें</button>
+          <button class="chip" data-q="How do I mitigate SQL injection?">SQL injection mitigation</button>
+        </div>
+      </div>
+    </div>
+
+    <form id="composer" class="composer">
+      <textarea id="input" rows="1" placeholder="Message Aethroxis Brain… (Enter to send, Shift+Enter for newline)"></textarea>
+      <button class="btn primary" type="submit" id="send">Send</button>
+    </form>
+  </main>
+</div>
+<script src="/app.js"></script>
+</body>
+</html>

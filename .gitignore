@@ -1,0 +1,35 @@
+# secrets
+.env
+
+# python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+
+# runtime state
+.run/
+logs/
+*.log
+databases/
+.aethroxis_config.json
+.aethroxis_decisions.json
+
+# models & binaries (downloaded by scripts\setup-model.ps1 - never commit)
+infrastructure/models/*
+!infrastructure/models/.gitkeep
+infrastructure/llama/
+*.gguf
+*.part
+*.parts/
+*.state
+
+# os / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.assembling
