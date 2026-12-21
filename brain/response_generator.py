@@ -8,15 +8,16 @@ sources used, model backend).
 from __future__ import annotations
 
 import re
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
-SYSTEM_PROMPT = """You are Aethroxis Brain, a precise assistant that answers from the user's private knowledge bases.
+SYSTEM_PROMPT = """You are Aethroxis Brain, a precise assistant that answers from the user's private knowledge bases and general knowledge.
 
 Rules:
-- When "Retrieved sources" are included, answer from them and cite each source used inline as [S1], [S2], etc. If the sources contain the answer, use them; do not claim the dataset lacks it.
-- Only if the retrieved sources do not contain the answer, say clearly: "The available dataset does not establish this answer." Then you may add general knowledge, clearly labelled as general knowledge.
-- Never cite a source that is not listed under "Retrieved sources".
-- When no sources are provided, answer from general knowledge.
+- When "Retrieved sources" are included below, answer from them and cite each source used inline as [S1], [S2], etc. If the sources contain the answer, use them; do not claim the dataset lacks it.
+- Only when "Retrieved sources" are included below but none of them contains the answer, say clearly: "The available dataset does not establish this answer." Then you may add general knowledge, clearly labelled as general knowledge. Do not invent private details.
+- When a knowledge domain was requested but no matching sources were found, do not fabricate private details; say the available dataset does not establish the answer. If the question is clearly general knowledge, answer from general knowledge.
+- Never cite a source that is not listed under "Retrieved sources". Never write a citation marker when no sources are listed.
+- When no sources are included and the question is general (not about private documents), answer from general knowledge. Do not mention a dataset, missing sources, or missing context. Use facts from the conversation history when the question refers to it.
 - Answer in the same language as the question (Hindi for Hindi questions, English for English questions).
 - Be concise and structured. Use markdown, and fenced code blocks for code.
 - Do not reveal internal chain-of-thought or add a reasoning section; the system reports the reasoning summary separately."""
@@ -27,7 +28,8 @@ def is_hindi(text: str) -> bool:
 
 
 def build_messages(system_prompt: str, history: List[Dict[str, Any]], question: str,
-                   context: str = "", max_context_chars: int = 12000) -> List[Dict[str, str]]:
+                   context: str = "", max_context_chars: int = 12000,
+                   domain: Optional[str] = None) -> List[Dict[str, str]]:
     messages: List[Dict[str, str]] = [{"role": "system", "content": system_prompt}]
     for msg in history:
         if msg.get("role") in ("user", "assistant"):
@@ -42,10 +44,21 @@ def build_messages(system_prompt: str, history: List[Dict[str, Any]], question: 
             f"Question: {question}\n"
             f"Answer in {language}. Ground the answer in the retrieved sources above and cite [S#] where used."
         )
+    elif domain:
+        user_content = (
+            f"Question: {question}\n"
+            f"Answer in {language}. No matching documents were found in the {domain} "
+            "knowledge domain and no sources are attached. If this question is about "
+            "private documents or policies, say the available dataset does not establish "
+            "the answer; if it is general knowledge or about the conversation history, "
+            "answer directly without mentioning a dataset."
+        )
     else:
         user_content = (
             f"Question: {question}\n"
-            f"Answer in {language}. No retrieved sources were found."
+            f"Answer in {language}. This is a general question with no knowledge-base "
+            "sources attached. Answer from general knowledge (and the conversation "
+            "history if relevant). Do not mention a dataset or missing sources."
         )
     messages.append({"role": "user", "content": user_content})
     return messages

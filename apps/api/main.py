@@ -3,34 +3,55 @@ Aethroxis Brain - FastAPI application
 
 Endpoints
 ---------
-POST   /api/v1/chat                  ask a question (grounded, cited)
-POST   /api/v1/chat/stream           same, server-sent events
-POST   /api/v1/knowledge/upload      upload a file into one domain
-POST   /api/v1/knowledge/index       (re)index one domain
-GET    /api/v1/knowledge/domains     per-domain document / chunk counts
-GET    /api/v1/models                configured backends + health
-GET    /api/v1/health                honest system health
-GET    /api/v1/conversations         list conversations
-GET    /api/v1/conversations/{id}    one conversation with messages
-DELETE /api/v1/conversations/{id}    delete a conversation
+POST   /api/v1/chat                          ask a question (grounded, cited)
+POST   /api/v1/chat/stream                   same, server-sent events
+POST   /api/v1/knowledge/upload              upload a file into one domain (tenant-scoped)
+POST   /api/v1/knowledge/index               (re)index one domain (tenant-scoped)
+GET    /api/v1/knowledge/domains             per-domain document / chunk / vector counts
+GET    /api/v1/knowledge/documents           list indexed documents (tenant-scoped)
+DELETE /api/v1/knowledge/documents/{domain}/{source}
+POST   /api/v1/knowledge/cleanup             remove orphan vectors / metadata rows
+GET    /api/v1/models                        configured backends, profiles, usage
+GET    /api/v1/health                        honest system health + components
+GET    /api/v1/conversations                 list conversations (tenant-scoped)
+GET    /api/v1/conversations/{id}            one conversation with messages
+DELETE /api/v1/conversations/{id}            delete a conversation
+GET    /api/v1/memory/user                   user-approved preferences
+PUT    /api/v1/memory/user                   set a preference (refuses secrets)
+DELETE /api/v1/memory/user                   delete all preferences
+DELETE /api/v1/memory/user/{key}             delete one preference
+GET    /api/v1/memory/projects/{project_id}  project memory (config + decisions)
+PUT    /api/v1/memory/projects/{project_id}/config
+POST   /api/v1/memory/projects/{project_id}/decisions
+DELETE /api/v1/memory/projects/{project_id}
+GET    /api/v1/memory/working?conversation_id=...
+DELETE /api/v1/memory/working?conversation_id=...
+GET    /api/v1/live                          liveness probe (no auth, no model)
 
 Design notes
 ------------
-* No mock model in the runtime path. If no inference backend answers,
-  the API returns 503 with an actionable message instead of fake text.
-* Three knowledge domains are physically separated: separate folders,
-  separate Qdrant collections, domain column on every metadata row and
-  a mandatory domain filter on every query.
-* /health reports exactly which embedder and which backend are live.
+* No mock model in the runtime path. If no inference backend answers, the API
+  returns 503 with an actionable message instead of fake text.
+* Three knowledge domains are physically separated per tenant: separate
+  folders, separate Qdrant collections, tenant/domain columns on every row and
+  mandatory domain + tenant filters on every query.
+* Auth: API_SECRET_KEY (single key, optional X-Tenant-Id) or TENANT_API_KEYS
+  ("tenant=key,..."). When auth is disabled the server only starts on a
+  loopback host unless REQUIRE_AUTH_NON_LOCAL=false; /health reports warnings.
+* CORS origins are explicitly configurable (default: localhost UI only).
 """
-
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
-import os
+import re
+import secrets
 import sys
+import threading
 import time
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -45,23 +66,25 @@ from fastapi import (
     Form,
     Header,
     HTTPException,
+    Query,
     Request,
     UploadFile,
 )
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, field_validator
+from starlette.datastructures import Headers, MutableHeaders
 
 from brain.conversation_engine import ConversationEngine
 from brain.core.config_manager import Settings, get_settings
-from brain.core.exceptions import ModelError
+from brain.core.exceptions import ModelError, VectorStoreError
 from brain.model_router import ModelRouter
 from knowledge.embeddings import EmbeddingService
 from knowledge.ingestion import IngestionPipeline, VALID_DOMAINS
 from knowledge.metadata_store import MetadataStore
 from knowledge.retrieval import Retriever
 from knowledge.vector_store import VectorStore
-from models.inference.model_provider import GenerationRequest
+from memory.manager import MemoryManager
+from models.registry.profiles import PROFILES, list_profiles
 
 logging.basicConfig(
     level=logging.INFO,
@@ -69,20 +92,8 @@ logging.basicConfig(
 )
 logger = logging.getLogger("aethroxis.api")
 
-app = FastAPI(
-    title="Aethroxis Brain",
-    description="Private-data reasoning engine (local inference, isolated domains).",
-    version="1.0.0",
-    docs_url="/api/docs",
-    redoc_url=None,
-)
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["GET", "POST", "DELETE"],
-    allow_headers=["*"],
-)
+_TENANT_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
+_PROJECT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 
 
 # --------------------------------------------------------------------------
@@ -113,16 +124,28 @@ class Runtime:
             self.metadata,
             top_k=settings.retrieval_top_k,
             candidates=settings.retrieval_candidates,
+            min_vector_score=settings.min_vector_score,
+            reranker_name=settings.reranker,
+            rerank_alpha=settings.rerank_alpha,
         )
+        self.memory = MemoryManager(settings)
         self.engine = ConversationEngine(
-            self.router, self.retriever, self.metadata, settings
+            self.router, self.retriever, self.metadata, settings, memory=self.memory
         )
 
     async def model_health(self) -> Dict[str, Any]:
         try:
             return await self.router.health()
         except Exception as exc:  # noqa: BLE001
-            return {"error": str(exc)}
+            return {"error": {"healthy": False, "kind": "error", "base_url": "",
+                              "model": "", "latency_ms": 0.0, "requests": 0,
+                              "errors": 0, "error": type(exc).__name__}}
+
+    def close(self) -> None:
+        try:
+            self.vectors.close()
+        finally:
+            self.metadata.close()
 
 
 runtime: Optional[Runtime] = None
@@ -130,14 +153,209 @@ runtime: Optional[Runtime] = None
 
 def get_runtime() -> Runtime:
     if runtime is None:
-        raise HTTPException(status_code=503, detail="Runtime is still starting up")
+        detail = getattr(app.state, "startup_error", None) or "Runtime is still starting up"
+        raise HTTPException(status_code=503, detail=detail)
     return runtime
 
 
 # --------------------------------------------------------------------------
-# Security: optional API key, per-IP rate limiting, audit log
+# ASGI middlewares: explicit CORS, request body size limit
 # --------------------------------------------------------------------------
+def _active_settings() -> Settings:
+    return runtime.settings if runtime is not None else get_settings()
+
+
+def _origin_allowed(allowed: List[str], origin: str) -> bool:
+    if "*" in allowed:
+        return True
+    return origin in allowed
+
+
+class DynamicCORSMiddleware:
+    """CORS driven by runtime settings (no hard-coded ``*`` in production)."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        settings = _active_settings()
+        allowed = settings.cors_origins_list
+        headers = Headers(scope=scope)
+        origin = headers.get("origin")
+        if not origin or not _origin_allowed(allowed, origin):
+            await self.app(scope, receive, send)
+            return
+        allow_value = "*" if "*" in allowed else origin
+        method = scope.get("method", "GET")
+        if method == "OPTIONS" and headers.get("access-control-request-method"):
+            req_headers = headers.get("access-control-request-headers") or (
+                "Authorization, Content-Type, X-API-Key, X-Tenant-Id"
+            )
+            resp_headers = [
+                ("access-control-allow-origin", allow_value),
+                ("access-control-allow-methods", "GET, POST, PUT, DELETE, OPTIONS"),
+                ("access-control-allow-headers", req_headers),
+                ("access-control-max-age", "600"),
+                ("vary", "Origin"),
+                ("content-length", "0"),
+            ]
+            await send({
+                "type": "http.response.start",
+                "status": 204,
+                "headers": [(k.encode("latin-1"), v.encode("latin-1")) for k, v in resp_headers],
+            })
+            await send({"type": "http.response.body", "body": b""})
+            return
+
+        async def send_wrapper(message):
+            if message["type"] == "http.response.start":
+                hdrs = MutableHeaders(scope=message)
+                hdrs["access-control-allow-origin"] = allow_value
+                hdrs["vary"] = "Origin"
+                hdrs["access-control-expose-headers"] = "Content-Type"
+            await send(message)
+
+        await self.app(scope, receive, send_wrapper)
+
+
+class _BodyTooLarge(Exception):
+    pass
+
+
+class RequestSizeLimitMiddleware:
+    """Reject oversized request bodies (separate larger allowance for uploads)."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        settings = _active_settings()
+        path = (scope.get("path") or "").rstrip("/")
+        is_upload = path == "/api/v1/knowledge/upload"
+        if is_upload:
+            limit = int(settings.max_upload_mb) * 1024 * 1024 + 2 * 1024 * 1024
+        else:
+            limit = max(1024, int(settings.max_request_bytes))
+        headers = Headers(scope=scope)
+        cl = headers.get("content-length")
+        if cl and cl.isdigit() and int(cl) > limit:
+            await self._reject(send)
+            return
+        received = 0
+        too_large = {"value": False}
+        started = {"value": False}
+
+        async def limited_receive():
+            nonlocal received
+            message = await receive()
+            if message.get("type") == "http.request":
+                received += len(message.get("body") or b"")
+                if received > limit:
+                    too_large["value"] = True
+                    raise _BodyTooLarge()
+            return message
+
+        async def tracking_send(message):
+            if too_large["value"]:
+                # The inner framework may convert our read error into its own
+                # 400 "error parsing the body" response. Drop that response and
+                # let the middleware emit a single 413 after the app returns.
+                return
+            if message.get("type") == "http.response.start":
+                started["value"] = True
+            await send(message)
+
+        try:
+            await self.app(scope, limited_receive, tracking_send)
+        except _BodyTooLarge:
+            pass
+        if too_large["value"]:
+            if not started["value"]:
+                await self._reject(send)
+            else:  # pragma: no cover - response already committed
+                logger.warning("request exceeded body limit after response start")
+
+    @staticmethod
+    async def _reject(send) -> None:
+        body = json.dumps({"detail": "request body too large"}).encode("utf-8")
+        await send({
+            "type": "http.response.start",
+            "status": 413,
+            "headers": [
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(body)).encode("ascii")),
+            ],
+        })
+        await send({"type": "http.response.body", "body": body})
+
+
+# --------------------------------------------------------------------------
+# Lifespan
+# --------------------------------------------------------------------------
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    global runtime
+    settings = get_settings(reload=True)
+    app.state.startup_error = None
+    for warning in settings.security_warnings():
+        logger.warning("security: %s", warning)
+    errors = settings.security_errors()
+    if errors:
+        message = "; ".join(errors)
+        logger.error("refusing to start: %s", message)
+        runtime = None
+        app.state.startup_error = message
+        raise RuntimeError(message)
+    Path(settings.data_dir).mkdir(parents=True, exist_ok=True)
+    try:
+        runtime = Runtime(settings)
+    except ModelError as exc:
+        # Keep the API up so /health can explain the problem honestly.
+        logger.error("no inference backend: %s", exc)
+        runtime = None
+        app.state.startup_error = str(exc)
+    else:
+        logger.info(
+            "Aethroxis Brain ready (embedder=%s, auth=%s, profile=%s)",
+            runtime.embedder.kind, settings.auth_mode, settings.default_profile,
+        )
+    try:
+        yield
+    finally:
+        if runtime is not None:
+            runtime.close()
+
+
+app = FastAPI(
+    title="Aethroxis Brain",
+    description="Private-data reasoning engine (local or remote inference, isolated domains, tenant-scoped data).",
+    version="1.1.0",
+    docs_url="/api/docs",
+    redoc_url=None,
+    lifespan=lifespan,
+)
+app.add_middleware(RequestSizeLimitMiddleware)
+app.add_middleware(DynamicCORSMiddleware)
+
+
+# --------------------------------------------------------------------------
+# Security: auth, tenant identity, rate limiting, audit log
+# --------------------------------------------------------------------------
+@dataclass
+class Identity:
+    tenant: str = "default"
+    auth_mode: str = "disabled"
+    client: str = "unknown"
+
+
 _rate_buckets: Dict[str, List[float]] = {}
+_rate_lock = threading.Lock()
 
 
 def audit(event: str, **fields: Any) -> None:
@@ -165,37 +383,89 @@ def audit(event: str, **fields: Any) -> None:
 
 def _check_rate_limit(client: str, limit: int) -> None:
     now = time.time()
-    window = [t for t in _rate_buckets.get(client, []) if now - t < 60]
-    if len(window) >= limit:
-        raise HTTPException(
-            status_code=429,
-            detail=f"Rate limit exceeded ({limit} requests/minute)",
-        )
-    window.append(now)
-    _rate_buckets[client] = window
+    with _rate_lock:
+        window = [t for t in _rate_buckets.get(client, []) if now - t < 60]
+        if len(window) >= limit:
+            raise HTTPException(
+                status_code=429,
+                detail=f"Rate limit exceeded ({limit} requests/minute)",
+            )
+        window.append(now)
+        _rate_buckets[client] = window
+        if len(_rate_buckets) > 5000:
+            stale = [
+                key for key, stamps in _rate_buckets.items()
+                if not stamps or now - stamps[-1] >= 60
+            ]
+            for key in stale:
+                _rate_buckets.pop(key, None)
+
+
+def _extract_api_key(x_api_key: Optional[str], authorization: Optional[str]) -> Optional[str]:
+    if x_api_key:
+        return x_api_key
+    if authorization and authorization.lower().startswith("bearer "):
+        return authorization[7:].strip()
+    return None
+
+
+def _resolve_identity(settings: Settings, supplied: Optional[str],
+                      x_tenant_id: Optional[str]) -> tuple[Optional[Identity], Optional[str]]:
+    """Return (identity, error_message); error_message implies HTTP 401/503."""
+    tenant_keys = settings.tenant_key_map()
+    header_tenant = (x_tenant_id or "").strip()
+    if tenant_keys:
+        tenant = tenant_keys.get(supplied) if supplied else None
+        if not tenant:
+            return None, "Invalid or missing API key"
+        return Identity(tenant=tenant, auth_mode="tenant-api-keys"), None
+    if settings.api_key:
+        if not supplied or not secrets.compare_digest(str(supplied), str(settings.api_key)):
+            return None, "Invalid or missing API key"
+        tenant = "default"
+        if header_tenant and settings.allow_tenant_header:
+            if not _TENANT_RE.match(header_tenant):
+                return None, "Invalid X-Tenant-Id header"
+            tenant = header_tenant
+        return Identity(tenant=tenant, auth_mode="single-api-key"), None
+    # Auth disabled: only allowed for local deployments (checked at startup too).
+    if settings.security_errors():
+        return None, "__misconfigured__"
+    tenant = "default"
+    if header_tenant and settings.allow_tenant_header:
+        if not _TENANT_RE.match(header_tenant):
+            return None, "Invalid X-Tenant-Id header"
+        tenant = header_tenant
+    return Identity(tenant=tenant, auth_mode="disabled"), None
 
 
 async def guard(
     request: Request,
     x_api_key: Optional[str] = Header(default=None),
     authorization: Optional[str] = Header(default=None),
-) -> None:
-    """Auth (when API_SECRET_KEY is set) + rate limiting."""
+    x_tenant_id: Optional[str] = Header(default=None),
+) -> Identity:
+    """Auth + tenant resolution + rate limiting for protected endpoints."""
     rt = get_runtime()
+    settings = rt.settings
     client = request.client.host if request.client else "unknown"
-    expected = rt.settings.api_key
-    if expected:
-        supplied = x_api_key
-        if not supplied and authorization and authorization.lower().startswith("bearer "):
-            supplied = authorization[7:]
-        if supplied != expected:
-            audit("auth_failed", path=request.url.path, client=client)
-            raise HTTPException(status_code=401, detail="Invalid or missing API key")
+    supplied = _extract_api_key(x_api_key, authorization)
+    identity, error = _resolve_identity(settings, supplied, x_tenant_id)
+    if error == "__misconfigured__":
+        raise HTTPException(
+            status_code=503,
+            detail="Server authentication configuration is unsafe for non-local access.",
+        )
+    if error or identity is None:
+        audit("auth_failed", path=request.url.path, client=client)
+        raise HTTPException(status_code=401, detail=error or "Unauthorized")
+    identity.client = client
     try:
-        _check_rate_limit(client, rt.settings.rate_limit_per_minute)
+        _check_rate_limit(client, settings.rate_limit_per_minute)
     except HTTPException:
         audit("rate_limited", path=request.url.path, client=client)
         raise
+    return identity
 
 
 # --------------------------------------------------------------------------
@@ -206,6 +476,9 @@ class ChatRequest(BaseModel):
     domain: Optional[str] = None
     conversation_id: Optional[str] = None
     stream: bool = False
+    profile: Optional[str] = None
+    provider: Optional[str] = None
+    project_id: Optional[str] = None
 
     @field_validator("message")
     @classmethod
@@ -222,38 +495,75 @@ class ChatRequest(BaseModel):
             raise ValueError(f"domain must be one of {list(VALID_DOMAINS)}")
         return v
 
+    @field_validator("profile")
+    @classmethod
+    def _profile(cls, v: Optional[str]) -> Optional[str]:
+        if v is not None:
+            v = v.strip().lower()
+            if v not in PROFILES:
+                raise ValueError(f"profile must be one of {sorted(PROFILES)}")
+        return v or None
+
+    @field_validator("provider")
+    @classmethod
+    def _provider(cls, v: Optional[str]) -> Optional[str]:
+        if v is not None:
+            v = v.strip()
+            return v or None
+        return v
+
+    @field_validator("project_id")
+    @classmethod
+    def _project(cls, v: Optional[str]) -> Optional[str]:
+        if v is not None:
+            v = v.strip()
+            if not v:
+                return None
+            if not _PROJECT_RE.match(v):
+                raise ValueError(
+                    "project_id must be 1-64 chars: letters, digits, '_', '-', '.'"
+                )
+        return v
+
 
 class IndexRequest(BaseModel):
     domain: str
 
 
-# --------------------------------------------------------------------------
-# Lifespan
-# --------------------------------------------------------------------------
-@app.on_event("startup")
-async def on_startup() -> None:
-    global runtime
-    settings = get_settings(reload=True)
-    Path(settings.data_dir).mkdir(parents=True, exist_ok=True)
-    try:
-        runtime = Runtime(settings)
-    except ModelError as exc:
-        # Keep the API up so /health can explain the problem honestly.
-        logger.error("no inference backend: %s", exc)
-        runtime = None
-        app.state.startup_error = str(exc)
-    logger.info("Aethroxis Brain ready (embedder=%s)", runtime.embedder.kind if runtime else "n/a")
+class CleanupRequest(BaseModel):
+    domain: Optional[str] = None
 
 
-@app.on_event("shutdown")
-async def on_shutdown() -> None:
-    if runtime is not None:
-        runtime.vectors.close()
-        runtime.metadata.close()
+class PreferenceRequest(BaseModel):
+    key: str = Field(min_length=1, max_length=64)
+    value: Any = None
+
+    @field_validator("key")
+    @classmethod
+    def _key(cls, v: str) -> str:
+        if not re.match(r"^[A-Za-z0-9_.-]{1,64}$", v):
+            raise ValueError("key may contain only letters, digits, '_', '-', '.'")
+        return v
+
+
+class DecisionRequest(BaseModel):
+    title: str = Field(min_length=1, max_length=120)
+    description: str = Field(default="", max_length=2000)
+    author: str = Field(default="user", max_length=60)
+    tags: List[str] = Field(default_factory=list)
 
 
 # --------------------------------------------------------------------------
-# Health / models
+# Global sanitized error handler
+# --------------------------------------------------------------------------
+@app.exception_handler(Exception)
+async def _unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+    logger.exception("unhandled error on %s %s", request.method, request.url.path)
+    return JSONResponse(status_code=500, content={"detail": "internal server error"})
+
+
+# --------------------------------------------------------------------------
+# Health / models / live
 # --------------------------------------------------------------------------
 @app.get("/api/v1/live")
 async def live() -> Dict[str, Any]:
@@ -273,10 +583,30 @@ async def health() -> Dict[str, Any]:
         v.get("healthy") for v in backends.values() if isinstance(v, dict)
     )
     embedder = runtime.embedder.health()
-    stats = runtime.metadata.domain_stats()
-    vector_counts = runtime.vectors.counts()
+    metadata_health = runtime.metadata.health()
+    vector_health = runtime.vectors.health()
+    embedder_ok = (
+        embedder.get("active") not in (None, "", "unavailable")
+        and bool(embedder.get("dimension_valid", True))
+    )
+    critical_ok = bool(metadata_health.get("ok")) and bool(vector_health.get("ok")) and embedder_ok
+    if not critical_ok:
+        status = "unhealthy"
+    elif any_backend:
+        status = "healthy"
+    else:
+        status = "degraded"
+    try:
+        stats = runtime.metadata.domain_stats(tenant="default")
+    except Exception:  # noqa: BLE001
+        stats = {}
+    try:
+        vector_counts = runtime.vectors.counts()
+    except VectorStoreError:
+        vector_counts = {}
+    settings = runtime.settings
     return {
-        "status": "healthy" if any_backend else "degraded",
+        "status": status,
         "uptime_seconds": round(time.time() - runtime.started_at, 1),
         "model": {
             "backends": backends,
@@ -284,6 +614,11 @@ async def health() -> Dict[str, Any]:
             "note": None if any_backend else "start the local model: scripts\\start.ps1",
         },
         "embedder": embedder,
+        "components": {
+            "metadata": metadata_health,
+            "vector_store": vector_health,
+            "embedder_ok": embedder_ok,
+        },
         "knowledge": {
             "domains": {
                 d: {
@@ -295,63 +630,136 @@ async def health() -> Dict[str, Any]:
             }
         },
         "storage": {
-            "metadata_db": runtime.settings.metadata_db,
-            "vector_dir": runtime.settings.vector_dir,
+            "metadata_db": settings.metadata_db,
+            "vector_dir": settings.vector_dir,
+        },
+        "security": {
+            "auth_mode": settings.auth_mode,
+            "tenant_isolation_header": bool(
+                settings.allow_tenant_header and settings.auth_mode != "tenant-api-keys"
+            ),
+            "warnings": settings.security_warnings(),
+            "errors": settings.security_errors(),
         },
     }
 
 
 @app.get("/api/v1/models")
-async def models() -> Dict[str, Any]:
+async def models(identity: Identity = Depends(guard)) -> Dict[str, Any]:
     rt = get_runtime()
     health_map = await rt.model_health()
+    providers = []
+    for p in rt.router.providers:
+        info = p.info().__dict__.copy()
+        info["healthy"] = bool(health_map.get(p.name, {}).get("healthy", False))
+        providers.append(info)
+    priority = rt.router.info().get("priority") or []
+    active = rt.router.info().get("active")
+    if not active:
+        # Before the first generation, report the highest-priority healthy
+        # provider as the active candidate (never a fictional/unhealthy one).
+        for name in priority:
+            if health_map.get(name, {}).get("healthy"):
+                active = name
+                break
     return {
-        "providers": [
-            {**p.info().__dict__, "healthy": health_map.get(p.name, {}).get("healthy", False)}
-            for p in rt.router.providers
-        ],
-        "active": rt.router.info().get("active"),
+        "providers": providers,
+        "active": active,
+        "priority": priority,
         "default_model": rt.settings.llm_model,
+        "default_profile": rt.settings.default_profile,
+        "profiles": list_profiles(),
+        "reasoning_mode": rt.settings.reasoning_mode,
         "embedder": rt.embedder.kind,
+        "usage": rt.router.usage.snapshot(),
     }
 
 
 # --------------------------------------------------------------------------
 # Chat
 # --------------------------------------------------------------------------
-@app.post("/api/v1/chat")
-async def chat(body: ChatRequest, _: None = Depends(guard)) -> JSONResponse:
-    rt = get_runtime()
-    try:
-        result = await rt.engine.answer(
-            body.message, domain=body.domain, conversation_id=body.conversation_id
+def _validate_provider(rt: Runtime, provider: Optional[str]) -> None:
+    if provider and provider not in rt.router.provider_names():
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"unknown provider '{provider}'; configured providers: "
+                f"{', '.join(rt.router.provider_names())}"
+            ),
         )
+
+
+@app.post("/api/v1/chat")
+async def chat(body: ChatRequest, identity: Identity = Depends(guard)) -> JSONResponse:
+    rt = get_runtime()
+    _validate_provider(rt, body.provider)
+    timeout = max(1.0, float(rt.settings.request_timeout_seconds))
+    try:
+        result = await asyncio.wait_for(
+            rt.engine.answer(
+                body.message,
+                domain=body.domain,
+                conversation_id=body.conversation_id,
+                tenant=identity.tenant,
+                project_id=body.project_id,
+                profile=body.profile,
+                provider=body.provider,
+            ),
+            timeout=timeout,
+        )
+    except asyncio.TimeoutError as exc:
+        audit("chat_timeout", domain=body.domain, tenant=identity.tenant)
+        raise HTTPException(
+            status_code=504, detail=f"chat timed out after {int(timeout)}s"
+        ) from exc
     except ModelError as exc:
+        audit("chat_unavailable", domain=body.domain, tenant=identity.tenant)
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:  # noqa: BLE001
         logger.exception("chat failed")
-        audit("chat_error", domain=body.domain, error=str(exc))
-        raise HTTPException(status_code=500, detail=f"chat failed: {exc}") from exc
-    audit("chat", domain=result.get("domain"), model=result.get("model"),
-          citations=len(result.get("citations", [])), conversation_id=result.get("conversation_id"))
+        audit("chat_error", domain=body.domain, error=type(exc).__name__,
+              tenant=identity.tenant)
+        raise HTTPException(
+            status_code=500, detail="internal error while answering the request"
+        ) from exc
+    audit(
+        "chat",
+        domain=result.get("domain"),
+        model=result.get("model"),
+        provider=result.get("provider"),
+        profile=result.get("profile"),
+        citations=len(result.get("citations", [])),
+        conversation_id=result.get("conversation_id"),
+        tenant=identity.tenant,
+    )
     return JSONResponse(result)
 
 
 @app.post("/api/v1/chat/stream")
-async def chat_stream(body: ChatRequest, _: None = Depends(guard)) -> StreamingResponse:
+async def chat_stream(body: ChatRequest, identity: Identity = Depends(guard)) -> StreamingResponse:
     rt = get_runtime()
+    _validate_provider(rt, body.provider)
+    audit("chat_stream", domain=body.domain, tenant=identity.tenant)
 
     async def events():
         try:
             async for event in rt.engine.answer_stream(
-                body.message, domain=body.domain, conversation_id=body.conversation_id
+                body.message,
+                domain=body.domain,
+                conversation_id=body.conversation_id,
+                tenant=identity.tenant,
+                project_id=body.project_id,
+                profile=body.profile,
+                provider=body.provider,
             ):
                 yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
         except ModelError as exc:
-            yield f"data: {json.dumps({'type': 'error', 'detail': str(exc)})}\n\n"
-        except Exception as exc:  # noqa: BLE001
+            yield f"data: {json.dumps({'type': 'error', 'detail': str(exc)}, ensure_ascii=False)}\n\n"
+        except Exception:  # noqa: BLE001
             logger.exception("stream failed")
-            yield f"data: {json.dumps({'type': 'error', 'detail': str(exc)})}\n\n"
+            yield f"data: {json.dumps({'type': 'error', 'detail': 'internal error while streaming the answer'})}\n\n"
 
     return StreamingResponse(
         events(),
@@ -367,82 +775,262 @@ async def chat_stream(body: ChatRequest, _: None = Depends(guard)) -> StreamingR
 async def knowledge_upload(
     domain: str = Form(...),
     file: UploadFile = File(...),
-    _: None = Depends(guard),
+    identity: Identity = Depends(guard),
 ) -> Dict[str, Any]:
     rt = get_runtime()
     if domain not in VALID_DOMAINS:
         raise HTTPException(status_code=400, detail=f"domain must be one of {list(VALID_DOMAINS)}")
-    data = await file.read()
     limit = rt.settings.max_upload_mb * 1024 * 1024
+    data = await file.read(limit + 1)
     if len(data) > limit:
         raise HTTPException(status_code=413, detail=f"file exceeds {rt.settings.max_upload_mb} MB")
     if not data:
         raise HTTPException(status_code=400, detail="empty file")
-    result = rt.ingestion.ingest_upload(domain, file.filename or "upload.txt", data)
+    result = rt.ingestion.ingest_upload(
+        domain, file.filename or "upload.txt", data, tenant=identity.tenant
+    )
     audit("upload", domain=domain, filename=file.filename, bytes=len(data),
-          status=result.get("status"))
+          status=result.get("status"), tenant=identity.tenant)
     if result.get("status") == "error":
         raise HTTPException(status_code=400, detail=result.get("detail"))
     return result
 
 
 @app.post("/api/v1/knowledge/index")
-async def knowledge_index(body: IndexRequest, _: None = Depends(guard)) -> Dict[str, Any]:
+async def knowledge_index(body: IndexRequest, identity: Identity = Depends(guard)) -> Dict[str, Any]:
     rt = get_runtime()
     if body.domain not in VALID_DOMAINS:
         raise HTTPException(status_code=400, detail=f"domain must be one of {list(VALID_DOMAINS)}")
-    result = rt.ingestion.reindex_domain(body.domain)
+    result = rt.ingestion.reindex_domain(body.domain, tenant=identity.tenant)
     audit("reindex", domain=body.domain, indexed=result.get("indexed"),
-          duplicates=result.get("duplicates"))
+          duplicates=result.get("duplicates"), tenant=identity.tenant)
     return result
 
 
 @app.get("/api/v1/knowledge/domains")
-async def knowledge_domains(_: None = Depends(guard)) -> Dict[str, Any]:
+async def knowledge_domains(identity: Identity = Depends(guard)) -> Dict[str, Any]:
     rt = get_runtime()
-    stats = rt.metadata.domain_stats()
-    counts = rt.vectors.counts()
-    return {
-        "domains": [
-            {
-                "name": d,
-                "documents": stats.get(d, {}).get("documents", 0),
-                "chunks": stats.get(d, {}).get("chunks", 0),
-                "vectors": counts.get(f"aethroxis_{d}", 0),
-                "isolated": True,
-            }
-            for d in VALID_DOMAINS
-        ]
-    }
+    stats = rt.metadata.domain_stats(tenant=identity.tenant)
+    domains = []
+    for d in VALID_DOMAINS:
+        try:
+            vectors = rt.vectors.count_ids(d, tenant=identity.tenant)
+        except VectorStoreError:
+            vectors = 0
+        domains.append({
+            "name": d,
+            "documents": stats.get(d, {}).get("documents", 0),
+            "chunks": stats.get(d, {}).get("chunks", 0),
+            "vectors": vectors,
+            "isolated": True,
+        })
+    return {"domains": domains}
+
+
+@app.get("/api/v1/knowledge/documents")
+async def knowledge_documents(
+    domain: Optional[str] = None,
+    identity: Identity = Depends(guard),
+) -> Dict[str, Any]:
+    rt = get_runtime()
+    if domain is not None and domain not in VALID_DOMAINS:
+        raise HTTPException(status_code=400, detail=f"domain must be one of {list(VALID_DOMAINS)}")
+    documents = rt.ingestion.list_documents(domain, tenant=identity.tenant)
+    return {"documents": documents}
+
+
+@app.delete("/api/v1/knowledge/documents/{domain}/{source:path}")
+async def knowledge_delete_document(
+    domain: str,
+    source: str,
+    identity: Identity = Depends(guard),
+) -> Dict[str, Any]:
+    rt = get_runtime()
+    if domain not in VALID_DOMAINS:
+        raise HTTPException(status_code=400, detail=f"domain must be one of {list(VALID_DOMAINS)}")
+    result = rt.ingestion.delete_document(domain, source, tenant=identity.tenant)
+    if result.get("status") == "not_found":
+        raise HTTPException(status_code=404, detail="document not found")
+    audit("document_deleted", domain=domain, source=source, tenant=identity.tenant)
+    return result
+
+
+@app.post("/api/v1/knowledge/cleanup")
+async def knowledge_cleanup(
+    body: Optional[CleanupRequest] = None,
+    identity: Identity = Depends(guard),
+) -> Dict[str, Any]:
+    rt = get_runtime()
+    domain = body.domain if body else None
+    if domain is not None and domain not in VALID_DOMAINS:
+        raise HTTPException(status_code=400, detail=f"domain must be one of {list(VALID_DOMAINS)}")
+    result = rt.ingestion.orphan_cleanup(domain=domain, tenant=identity.tenant)
+    audit("knowledge_cleanup", domain=domain, tenant=identity.tenant,
+          removed=result.get("total_vectors_removed"))
+    return result
 
 
 # --------------------------------------------------------------------------
-# Conversations
+# Conversations (tenant-scoped)
 # --------------------------------------------------------------------------
 @app.get("/api/v1/conversations")
-async def list_conversations(_: None = Depends(guard)) -> Dict[str, Any]:
+async def list_conversations(identity: Identity = Depends(guard)) -> Dict[str, Any]:
     rt = get_runtime()
-    return {"conversations": rt.metadata.list_conversations(limit=100)}
+    return {"conversations": rt.metadata.list_conversations(limit=100, tenant=identity.tenant)}
 
 
 @app.get("/api/v1/conversations/{conversation_id}")
-async def get_conversation(conversation_id: str, _: None = Depends(guard)) -> Dict[str, Any]:
+async def get_conversation(conversation_id: str, identity: Identity = Depends(guard)) -> Dict[str, Any]:
     rt = get_runtime()
-    if not rt.metadata.conversation_exists(conversation_id):
+    if not rt.metadata.conversation_exists(conversation_id, tenant=identity.tenant):
         raise HTTPException(status_code=404, detail="conversation not found")
+    conv = rt.metadata.get_conversation(conversation_id) or {}
     return {
         "id": conversation_id,
+        "title": conv.get("title"),
+        "project_id": conv.get("project_id"),
+        "summary": conv.get("summary") or "",
+        "created_at": conv.get("created_at"),
+        "updated_at": conv.get("updated_at"),
         "messages": rt.metadata.get_messages(conversation_id, limit=200),
     }
 
 
 @app.delete("/api/v1/conversations/{conversation_id}")
-async def delete_conversation(conversation_id: str, _: None = Depends(guard)) -> Dict[str, Any]:
+async def delete_conversation(conversation_id: str, identity: Identity = Depends(guard)) -> Dict[str, Any]:
     rt = get_runtime()
-    deleted = rt.metadata.delete_conversation(conversation_id)
+    deleted = rt.metadata.delete_conversation(conversation_id, tenant=identity.tenant)
     if not deleted:
         raise HTTPException(status_code=404, detail="conversation not found")
-    audit("conversation_deleted", conversation_id=conversation_id)
+    try:
+        rt.memory.working.delete(identity.tenant, conversation_id)
+    except Exception:  # noqa: BLE001
+        logger.warning("could not clear working context for deleted conversation")
+    audit("conversation_deleted", conversation_id=conversation_id, tenant=identity.tenant)
+    return {"deleted": conversation_id}
+
+
+# --------------------------------------------------------------------------
+# Memory (user-approved preferences, project memory, working context)
+# --------------------------------------------------------------------------
+def _bad_request(exc: ValueError) -> HTTPException:
+    return HTTPException(status_code=400, detail=str(exc))
+
+
+@app.get("/api/v1/memory/user")
+async def get_user_memory(identity: Identity = Depends(guard)) -> Dict[str, Any]:
+    rt = get_runtime()
+    return {"preferences": rt.memory.user.get_all(identity.tenant)}
+
+
+@app.put("/api/v1/memory/user")
+async def put_user_memory(body: PreferenceRequest, identity: Identity = Depends(guard)) -> Dict[str, Any]:
+    rt = get_runtime()
+    try:
+        rt.memory.user.set_preference(identity.tenant, body.key, body.value)
+    except ValueError as exc:
+        raise _bad_request(exc) from exc
+    audit("user_memory_updated", key=body.key, tenant=identity.tenant)
+    return {"preferences": rt.memory.user.get_all(identity.tenant)}
+
+
+@app.delete("/api/v1/memory/user")
+async def delete_all_user_memory(identity: Identity = Depends(guard)) -> Dict[str, Any]:
+    rt = get_runtime()
+    rt.memory.user.delete_all(identity.tenant)
+    audit("user_memory_deleted", scope="all", tenant=identity.tenant)
+    return {"deleted": "all"}
+
+
+@app.delete("/api/v1/memory/user/{key}")
+async def delete_user_memory(key: str, identity: Identity = Depends(guard)) -> Dict[str, Any]:
+    rt = get_runtime()
+    removed = rt.memory.user.delete_preference(identity.tenant, key)
+    if not removed:
+        raise HTTPException(status_code=404, detail="preference not found")
+    audit("user_memory_deleted", key=key, tenant=identity.tenant)
+    return {"deleted": key}
+
+
+@app.get("/api/v1/memory/projects/{project_id}")
+async def get_project_memory(project_id: str, identity: Identity = Depends(guard)) -> Dict[str, Any]:
+    rt = get_runtime()
+    try:
+        return rt.memory.projects.get(identity.tenant, project_id)
+    except ValueError as exc:
+        raise _bad_request(exc) from exc
+
+
+@app.put("/api/v1/memory/projects/{project_id}/config")
+async def put_project_config(
+    project_id: str,
+    body: PreferenceRequest,
+    identity: Identity = Depends(guard),
+) -> Dict[str, Any]:
+    rt = get_runtime()
+    try:
+        data = rt.memory.projects.set_config(identity.tenant, project_id, body.key, body.value)
+    except ValueError as exc:
+        raise _bad_request(exc) from exc
+    audit("project_memory_updated", project_id=project_id, key=body.key,
+          tenant=identity.tenant)
+    return data
+
+
+@app.post("/api/v1/memory/projects/{project_id}/decisions")
+async def add_project_decision(
+    project_id: str,
+    body: DecisionRequest,
+    identity: Identity = Depends(guard),
+) -> Dict[str, Any]:
+    rt = get_runtime()
+    try:
+        data = rt.memory.projects.add_decision(
+            identity.tenant, project_id, body.title, body.description,
+            author=body.author, tags=body.tags,
+        )
+    except ValueError as exc:
+        raise _bad_request(exc) from exc
+    audit("project_decision_added", project_id=project_id, tenant=identity.tenant)
+    return data
+
+
+@app.delete("/api/v1/memory/projects/{project_id}")
+async def delete_project_memory(project_id: str, identity: Identity = Depends(guard)) -> Dict[str, Any]:
+    rt = get_runtime()
+    try:
+        deleted = rt.memory.projects.delete(identity.tenant, project_id)
+    except ValueError as exc:
+        raise _bad_request(exc) from exc
+    if not deleted:
+        raise HTTPException(status_code=404, detail="project memory not found")
+    audit("project_memory_deleted", project_id=project_id, tenant=identity.tenant)
+    return {"deleted": project_id}
+
+
+@app.get("/api/v1/memory/working")
+async def get_working_context(
+    conversation_id: str = Query(min_length=1, max_length=128),
+    identity: Identity = Depends(guard),
+) -> Dict[str, Any]:
+    rt = get_runtime()
+    if not rt.metadata.conversation_exists(conversation_id, tenant=identity.tenant):
+        raise HTTPException(status_code=404, detail="conversation not found")
+    return {
+        "conversation_id": conversation_id,
+        "context": rt.memory.working.get(identity.tenant, conversation_id) or {},
+    }
+
+
+@app.delete("/api/v1/memory/working")
+async def delete_working_context(
+    conversation_id: str = Query(min_length=1, max_length=128),
+    identity: Identity = Depends(guard),
+) -> Dict[str, Any]:
+    rt = get_runtime()
+    if not rt.metadata.conversation_exists(conversation_id, tenant=identity.tenant):
+        raise HTTPException(status_code=404, detail="conversation not found")
+    rt.memory.working.delete(identity.tenant, conversation_id)
     return {"deleted": conversation_id}
 
 

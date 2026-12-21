@@ -20,6 +20,12 @@ _SECRET_VALUE_RE = re.compile(
     r"AKIA[0-9A-Z]{12,}|xox[baprs]-[A-Za-z0-9\-]{8,}|-----BEGIN [A-Z ]*PRIVATE KEY-----)"
 )
 _RANDOMISH_RE = re.compile(r"^[A-Za-z0-9_\-+/=]{32,}$")
+# Credential assignments inside free text, e.g. "use password=hunter2" or
+# "token: abc123" in a project decision description.
+_SECRET_ASSIGNMENT_RE = re.compile(
+    r"(?i)\b(?:password|passwd|pwd|secret|token|api[_-]?key|apikey|private[_-]?key|"
+    r"access[_-]?key|client[_-]?secret|auth[_-]?token)\b\s*[:=]\s*\S{3,}"
+)
 
 
 def looks_like_secret(key: str, value: Any) -> bool:
@@ -29,6 +35,8 @@ def looks_like_secret(key: str, value: Any) -> bool:
         return True
     if isinstance(value, str):
         if _SECRET_VALUE_RE.search(value):
+            return True
+        if _SECRET_ASSIGNMENT_RE.search(value):
             return True
         compact = value.strip()
         if _RANDOMISH_RE.match(compact):

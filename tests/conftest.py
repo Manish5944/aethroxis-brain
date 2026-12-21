@@ -75,6 +75,76 @@ class UnhealthyProvider(ModelProvider):
         return False
 
 
+class ScriptedProvider(ModelProvider):
+    """Deterministic provider with scripted replies/errors for orchestration tests.
+
+    NEVER a real model: proves routing/retry/fallback logic only.
+    """
+
+    kind = "fake-scripted"
+
+    def __init__(self, name: str = "scripted-test-provider",
+                 model: str = "scripted-model", replies=None,
+                 stream_replies=None, healthy: bool = True):
+        super().__init__(base_url="http://scripted.invalid", model=model)
+        self.name = name
+        self.healthy = healthy
+        self.replies = list(replies or [])
+        self.stream_replies = list(stream_replies or [])
+        self.calls: List[GenerationRequest] = []
+        self.stream_calls: List[GenerationRequest] = []
+        self.health_calls = 0
+
+    def _next(self, items):
+        idx = len(items) - 1
+        if idx >= len(self.replies if items is not None else []):
+            pass
+        return idx
+
+    async def chat(self, request: GenerationRequest) -> GenerationResponse:
+        idx = len(self.calls)
+        self.calls.append(request)
+        if idx >= len(self.replies):
+            return GenerationResponse(text="SCRIPTED", model=self.model,
+                                      provider=self.name)
+        item = self.replies[idx]
+        if callable(item):
+            item = item(request)
+        if isinstance(item, BaseException):
+            raise item
+        if isinstance(item, GenerationResponse):
+            if not item.provider:
+                item.provider = self.name
+            if not item.model:
+                item.model = self.model
+            return item
+        return GenerationResponse(text=str(item), model=self.model,
+                                  provider=self.name,
+                                  usage={"total_tokens": 4})
+
+    async def chat_stream(self, request: GenerationRequest):
+        idx = len(self.stream_calls)
+        self.stream_calls.append(request)
+        item = self.stream_replies[idx] if idx < len(self.stream_replies) else ["STREAM"]
+        if callable(item):
+            item = item(request)
+        if isinstance(item, BaseException):
+            raise item
+        if hasattr(item, "__aiter__"):
+            async for token in item:
+                yield token
+            return
+        if isinstance(item, (list, tuple)):
+            for token in item:
+                yield token
+            return
+        yield str(item)
+
+    async def health(self) -> bool:
+        self.health_calls += 1
+        return self.healthy
+
+
 @pytest.fixture()
 def make_settings(tmp_path):
     """Factory producing an isolated Settings pointing at tmp dirs."""

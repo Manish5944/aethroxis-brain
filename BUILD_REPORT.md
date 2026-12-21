@@ -1,4 +1,10 @@
-# Aethroxis Brain — Build Report
+# Aethroxis Brain — Build Report (historical, initial build)
+
+> **Historical document:** this is the report from the initial build (pre-upgrade
+> commit `075c9d9`). Several statements in it were inaccurate or incomplete — see
+> `docs/UPGRADE_AUDIT.md` for the audit. For the current architecture, verified
+> results and remaining limitations use `docs/UPGRADE_FINAL_REPORT.md`,
+> `README.md` and `docs/ARCHITECTURE.md`.
 
 **Date:** 2026-12-21
 **Project:** `C:\Users\MANISH\Aethroxis_Brain`

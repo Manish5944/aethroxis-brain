@@ -1,26 +1,35 @@
 """
 Aethroxis Brain - Embeddings
 
-Two interchangeable embedders, both 384-dimensional:
+Two interchangeable embedders, both using the configured dimension
+(default 384):
 
 1. NeuralEmbedder  - calls a llama.cpp embedding server (multilingual-e5-small
                      GGUF) over the OpenAI /embeddings API. Real neural
                      multilingual embeddings when the server is running.
+                     Responses are dimension-validated.
 2. HashingEmbedder - deterministic feature hashing of word uni/bi-grams.
                      Unicode-safe (works for Hindi), no model download.
                      Used as a transparent fallback; /health reports which
                      embedder is active so nothing is hidden.
+
+The active embedder's signature (kind + dimension) is recorded per domain at
+ingestion time. If the active embedder changes later, retrieval refuses to mix
+incomparable vector spaces and reports an embedding mismatch; reindexing the
+domain rebuilds its vectors with the new embedder.
 """
 from __future__ import annotations
 
 import hashlib
 import logging
 import math
-import re
-from typing import List, Sequence, Union
+import threading
+import time
+from typing import List, Optional, Sequence, Union
 
 import requests
 
+from brain.core.exceptions import EmbeddingError
 from knowledge.text_utils import content_terms
 
 logger = logging.getLogger(__name__)
@@ -39,7 +48,8 @@ class HashingEmbedder:
     kind = "hashing-384 (lexical fallback)"
 
     def __init__(self, dim: int = DIM):
-        self.dim = dim
+        self.dim = int(dim)
+        self.kind = f"hashing-{self.dim} (lexical fallback)"
 
     def _embed_one(self, text: str) -> List[float]:
         words = content_terms(text)
@@ -77,84 +87,194 @@ class HashingEmbedder:
 class NeuralEmbedder:
     kind = "neural (llama.cpp embeddings)"
 
-    def __init__(self, base_url: str, model: str, timeout: float = 30.0):
+    def __init__(self, base_url: str, model: str, timeout: float = 30.0, dim: int = DIM):
         self.base_url = base_url.rstrip("/")
         self.model = model
-        self.timeout = timeout
+        self.timeout = float(timeout)
+        self.dim = int(dim)
+
+    def _validate(self, rows: Sequence[Sequence[float]], expected_count: int) -> List[List[float]]:
+        if len(rows) != expected_count:
+            raise EmbeddingError(
+                f"embedding backend returned {len(rows)} vectors for {expected_count} inputs"
+            )
+        out: List[List[float]] = []
+        for i, row in enumerate(rows):
+            if not isinstance(row, (list, tuple)):
+                raise EmbeddingError(f"embedding {i} is not a vector")
+            if len(row) != self.dim:
+                raise EmbeddingError(
+                    f"embedding dimension mismatch: expected {self.dim}, got {len(row)}"
+                )
+            out.append([float(v) for v in row])
+        return out
+
+    def _post(self, inputs: List[str]) -> List[List[float]]:
+        try:
+            resp = requests.post(
+                f"{self.base_url}/embeddings",
+                json={"input": inputs, "model": self.model},
+                timeout=self.timeout,
+            )
+            resp.raise_for_status()
+            payload = resp.json()
+            data = payload["data"]
+        except EmbeddingError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise EmbeddingError(f"neural embedding request failed: {type(exc).__name__}: {exc}") from exc
+        if not isinstance(data, list):
+            raise EmbeddingError("embedding backend returned malformed data")
+        rows = sorted(data, key=lambda r: r.get("index", 0) if isinstance(r, dict) else 0)
+        embeddings = [r.get("embedding") for r in rows if isinstance(r, dict)]
+        return self._validate(embeddings, len(inputs))
 
     def encode(self, texts: Union[str, Sequence[str]]) -> List[List[float]]:
         """Embed passages (documents). E5 models expect the `passage: ` prefix."""
         if isinstance(texts, str):
             texts = [texts]
+        if not texts:
+            return []
         payload = [t if t.startswith(("passage: ", "query: ")) else "passage: " + t for t in texts]
-        resp = requests.post(
-            f"{self.base_url}/embeddings",
-            json={"input": payload, "model": self.model},
-            timeout=self.timeout,
-        )
-        resp.raise_for_status()
-        data = resp.json()["data"]
-        rows = sorted(data, key=lambda r: r.get("index", 0))
-        return [row["embedding"] for row in rows]
+        return self._post(payload)
 
     def encode_one(self, text: str) -> List[float]:
         """Embed a search query. E5 models expect the `query: ` prefix."""
         q = text if text.startswith("query: ") else "query: " + text
-        resp = requests.post(
-            f"{self.base_url}/embeddings",
-            json={"input": [q], "model": self.model},
-            timeout=self.timeout,
-        )
-        resp.raise_for_status()
-        data = sorted(resp.json()["data"], key=lambda r: r.get("index", 0))
-        return data[0]["embedding"]
+        return self._post([q])[0]
 
-    def healthy(self) -> bool:
+    def healthy(self, timeout: Optional[float] = None) -> bool:
         try:
             resp = requests.post(
                 f"{self.base_url}/embeddings",
                 json={"input": ["passage: health probe"], "model": self.model},
-                timeout=min(self.timeout, 0.75),
+                timeout=min(self.timeout, timeout if timeout is not None else 0.75),
             )
             resp.raise_for_status()
             rows = sorted(resp.json()["data"], key=lambda r: r.get("index", 0))
-            return len(rows) == 1 and len(rows[0]["embedding"]) == DIM
+            if len(rows) != 1:
+                return False
+            emb = rows[0]["embedding"]
+            return isinstance(emb, list) and len(emb) == self.dim
         except Exception as exc:  # noqa: BLE001
             logger.debug("neural embedder unavailable: %s", exc)
             return False
 
 
 class EmbeddingService:
-    """Chooses the best available embedder and exposes a stable API."""
+    """Chooses the best available embedder and exposes a stable API.
+
+    * If the neural server is reachable its vectors are used.
+    * On a neural failure the service transparently falls back to hashing for
+      that call (never returns an error to ingestion/retrieval unless hashing
+      itself fails).
+    * While on the fallback it re-probes the neural server at most once every
+      ``embed_retry_seconds`` so a server that starts later is picked up.
+    """
 
     def __init__(self, settings):
-        self._neural = NeuralEmbedder(settings.embed_base_url, settings.embed_model)
-        self._hashing = HashingEmbedder(settings.embed_dim)
+        self.dim = int(getattr(settings, "embed_dim", DIM) or DIM)
+        self._neural = NeuralEmbedder(
+            settings.embed_base_url, settings.embed_model,
+            timeout=float(getattr(settings, "embed_timeout", 30.0) or 30.0),
+            dim=self.dim,
+        )
+        self._hashing = HashingEmbedder(self.dim)
         self._active = None
+        self._retry_seconds = max(0.0, float(getattr(settings, "embed_retry_seconds", 30.0) or 0.0))
+        self._next_probe = 0.0
+        self._last_error: Optional[str] = None
+        self._lock = threading.RLock()
 
     def _pick(self):
-        if self._active is None:
-            self._active = self._neural if self._neural.healthy() else self._hashing
-            logger.info("embedder active: %s", self._active.kind)
-        return self._active
+        with self._lock:
+            now = time.time()
+            if self._active is None:
+                if self._neural.healthy():
+                    self._active = self._neural
+                else:
+                    self._active = self._hashing
+                    self._next_probe = now + self._retry_seconds
+                logger.info("embedder active: %s", self._active.kind)
+            elif self._active is self._hashing and now >= self._next_probe:
+                if self._neural.healthy():
+                    self._active = self._neural
+                    self._last_error = None
+                    logger.info("neural embedder recovered; switching to %s", self._neural.kind)
+                else:
+                    self._next_probe = now + self._retry_seconds
+            return self._active
 
     @property
     def kind(self) -> str:
         return self._pick().kind
 
+    @property
+    def neural_configured(self) -> bool:
+        return bool(self._neural.base_url)
+
+    @property
+    def signature(self) -> str:
+        """Stable id of the active embedding space (kind + dimension)."""
+        return f"{self.kind}|dim={self.dim}"
+
     def encode(self, texts: Union[str, Sequence[str]]) -> List[List[float]]:
-        return self._pick().encode(texts)
+        single = isinstance(texts, str)
+        items = [texts] if single else list(texts)
+        if not items:
+            return []
+        with self._lock:
+            active = self._pick()
+            try:
+                vectors = active.encode(items)
+                self._validate(vectors, len(items))
+                return vectors
+            except EmbeddingError as exc:
+                if active is self._hashing:
+                    raise
+                self._last_error = f"{type(exc).__name__}: {exc}"[:200]
+                logger.warning("neural embedder failed (%s); falling back to lexical embedder", exc)
+                self._active = self._hashing
+                self._next_probe = time.time() + self._retry_seconds
+                vectors = self._hashing.encode(items)
+                self._validate(vectors, len(items))
+                return vectors
+
+    def _validate(self, vectors: Sequence[Sequence[float]], expected: int) -> None:
+        if len(vectors) != expected:
+            raise EmbeddingError(f"embedder returned {len(vectors)} vectors for {expected} inputs")
+        for vec in vectors:
+            if len(vec) != self.dim:
+                raise EmbeddingError(
+                    f"embedder returned dimension {len(vec)}, expected {self.dim}"
+                )
 
     def encode_one(self, text: str) -> List[float]:
         return self.encode([text])[0]
 
     def health(self) -> dict:
-        active = self.kind
-        # If the neural embedder is already active there is nothing to probe;
-        # otherwise probe it once (short timeout) so the report stays honest.
-        neural_ok = True if active is self._neural else self._neural.healthy()
-        return {
-            "active": active,
-            "neural_available": neural_ok,
-            "dim": DIM,
-        }
+        try:
+            active = self._pick()
+            if active is self._neural:
+                neural_ok = True
+            else:
+                neural_ok = self._neural.healthy(timeout=0.25)
+                if neural_ok:
+                    self._next_probe = 0.0
+            return {
+                "active": active.kind,
+                "neural_available": bool(neural_ok),
+                "dim": self.dim,
+                "dimension_valid": True,
+                "fallback": active is self._hashing,
+                "last_error": self._last_error,
+            }
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "active": "unavailable",
+                "neural_available": False,
+                "dim": self.dim,
+                "dimension_valid": False,
+                "fallback": False,
+                "last_error": f"{type(exc).__name__}: {str(exc)[:150]}",
+            }

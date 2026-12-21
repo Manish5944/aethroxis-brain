@@ -13,7 +13,28 @@ logger = logging.getLogger(__name__)
 
 
 class ProviderError(Exception):
-    """Raised when an inference backend fails."""
+    """Raised when an inference backend fails.
+
+    Attributes
+    ----------
+    retryable:
+        True when the failure happened *before* the backend accepted the
+        generation request (connection refused, timeout, 5xx, rate limit).
+        Only retryable failures may be failed over to another provider.
+    accepted:
+        True when the backend may already have started generating (for
+        example a stream broke after some tokens were emitted). Such a
+        request must never be retried elsewhere, to avoid duplicate output.
+    status_code:
+        HTTP status if the backend returned one.
+    """
+
+    def __init__(self, message: str, *, retryable: bool = True,
+                 accepted: bool = False, status_code: Optional[int] = None):
+        super().__init__(message)
+        self.retryable = retryable and not accepted
+        self.accepted = accepted
+        self.status_code = status_code
 
 
 @dataclass
@@ -46,6 +67,7 @@ class GenerationResponse:
     finish_reason: str = "stop"
     usage: Optional[Dict[str, int]] = None
     model: str = ""
+    provider: str = ""
 
 
 @dataclass
@@ -58,6 +80,7 @@ class ProviderInfo:
     latency_ms: float = 0.0
     requests: int = 0
     errors: int = 0
+    last_model: str = ""
 
 
 class ModelProvider:
@@ -74,6 +97,7 @@ class ModelProvider:
         self.latency_ms = 0.0
         self.requests = 0
         self.errors = 0
+        self.last_model = model
 
     async def chat(self, request: GenerationRequest) -> GenerationResponse:
         raise NotImplementedError
@@ -95,4 +119,5 @@ class ModelProvider:
             latency_ms=self.latency_ms,
             requests=self.requests,
             errors=self.errors,
+            last_model=getattr(self, "last_model", "") or self.model,
         )

@@ -124,57 +124,102 @@ class RecursiveChunker(Chunker):
 
 
 class CodeChunker(Chunker):
-    """Language-aware chunker for source code."""
+    """Language-aware chunker for source code.
+
+    Unlike a raw sliding window this chunker prefers to break at blank lines or
+    at new lines that start a new top-level/indented definition (``def``,
+    ``class``, ``function``, ``import``, ...), so functions are rarely split
+    mid-line. Consecutive chunks overlap by up to ``chunk_overlap`` characters
+    (aligned to a newline when possible) to keep context across boundaries.
+    """
+
+    _BOUNDARY = re.compile(
+        r"^\s*(?:async\s+def|def|class|function|export\s+|import\s+|from\s+|"
+        r"public\s+|private\s+|protected\s+|func\s+|fn\s+|struct\s+|impl\s+|"
+        r"interface\s+|type\s+|const\s+|let\s+|var\s+|@\w+|#\s|//\s|/\*)"
+    )
+    _DEF = re.compile(
+        r"^(?:async\s+def|def|class|function|export\s+|public\s+|private\s+|"
+        r"protected\s+|func\s+|struct\s+|impl\s+|interface\s+)"
+    )
 
     def __init__(self, chunk_size: int = 1000, chunk_overlap: int = 100):
-        self.chunk_size = chunk_size
-        self.chunk_overlap = chunk_overlap
+        self.chunk_size = max(100, int(chunk_size))
+        self.chunk_overlap = max(0, min(int(chunk_overlap), self.chunk_size // 2))
+
+    def _find_break(self, content: str, start: int, target_end: int) -> int:
+        """Pick a line boundary near ``target_end`` (searching a small window)."""
+        n = len(content)
+        if target_end >= n:
+            return n
+        window_lo = max(start + 1, target_end - min(400, self.chunk_size // 3))
+        window_hi = min(n, target_end + 100)
+        best_def = -1
+        best_blank = -1
+        best_line = -1
+        pos = content.rfind("\n", window_lo, window_hi)
+        while pos != -1:
+            line_start = pos + 1
+            line_end = content.find("\n", line_start)
+            if line_end == -1:
+                line_end = n
+            line = content[line_start:line_end]
+            if not line.strip():  # blank line
+                if pos > best_blank:
+                    best_blank = pos
+            else:
+                if self._DEF.match(line) and pos > best_def:
+                    best_def = pos
+                if pos > best_line:
+                    best_line = pos
+            prev = content.rfind("\n", window_lo, pos)
+            if prev == pos:
+                break
+            pos = prev
+        # Prefer a definition boundary, then a blank line, then any line end.
+        for candidate in (best_def, best_blank, best_line):
+            if candidate > start:
+                return candidate
+        return target_end
+
+    def _line_of(self, content: str, offset: int) -> int:
+        return content.count("\n", 0, max(0, offset)) + 1
 
     def chunk(self, content: str, metadata: Dict[str, Any]) -> ChunkResult:
-        """Split code content while respecting language syntax."""
-        # For now, use recursive chunking but preserve function boundaries
-        # when possible
-        chunks = []
+        """Split code content respecting line and definition boundaries."""
+        chunks: List[str] = []
+        spans: List[tuple] = []
         start = 0
+        n = len(content)
+        while start < n:
+            remaining = n - start
+            if remaining <= self.chunk_size:
+                end = n
+            else:
+                target_end = start + self.chunk_size
+                end = self._find_break(content, start, target_end)
+                if end <= start:
+                    end = min(n, target_end)
+            piece = content[start:end]
+            stripped = piece.strip()
+            if stripped:
+                lead = len(piece) - len(piece.lstrip())
+                trail = len(piece) - len(piece.rstrip())
+                chunks.append(stripped)
+                spans.append((start + lead, end - trail))
+            if end >= n:
+                break
+            next_start = end - self.chunk_overlap
+            if next_start <= start:
+                next_start = end
+            if self.chunk_overlap > 0:
+                nl = content.find("\n", next_start, end)
+                if nl != -1 and nl + 1 < end:
+                    next_start = nl + 1
+            start = max(start + 1, next_start)
 
-        while start < len(content):
-            end = start + self.chunk_size
-
-            # Try to find a reasonable breaking point
-            if end < len(content):
-                # Look for function boundaries, import blocks, etc.
-                search_start = max(start, end - 100)
-                search_end = min(end + 100, len(content))
-                segment = content[search_start:search_end]
-
-                # Look for common code patterns to break at
-                break_points = [
-                    "\n\n",  # double newlines
-                    "\n# ",  # Python comments
-                    "\nimport ",  # Python imports
-                    "\nfrom ",  # Python from imports
-                    "}\n",  # Block ending
-                ]
-
-                best_break = -1
-                for pattern in break_points:
-                    pos = segment.rfind(pattern, 0, self.chunk_size - search_start)
-                    if pos > best_break:
-                        best_break = pos
-
-                if best_break > 0:
-                    actual_end = search_start + best_break + len(pattern.split("\n")[0])
-                    end = min(actual_end, len(content))
-
-            chunk = content[start:end].strip()
-            if chunk:
-                chunks.append(chunk)
-
-            start = end
-
-        # Build metadata for each chunk
         chunk_metadata = []
-        for i in range(len(chunks)):
+        for i, (s, e) in enumerate(spans):
             chunk_metadata.append({
                 **metadata,
                 "chunk_index": i,
@@ -182,10 +227,11 @@ class CodeChunker(Chunker):
                 "chunk_size": self.chunk_size,
                 "chunk_overlap": self.chunk_overlap,
                 "is_code": True,
+                "line_start": self._line_of(content, s),
+                "line_end": self._line_of(content, e),
             })
 
         chunk_ids = [f"code_chunk_{i}" for i in range(len(chunks))]
-
         return ChunkResult(
             chunks=chunks,
             metadata=chunk_metadata,

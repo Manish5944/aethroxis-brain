@@ -15,6 +15,14 @@ venv/
 logs/
 *.log
 databases/
+backups/
+evaluation/results/
+
+# user-uploaded knowledge documents (tracked sample docs are not affected)
+knowledge_domains/*/tenants/
+knowledge_domains/*/documents/*
+!knowledge_domains/*/documents/__init__.py
+!knowledge_domains/*/documents/sample_*
 .aethroxis_config.json
 .aethroxis_decisions.json
 

@@ -4,13 +4,16 @@ on:
   push:
   pull_request:
 
+env:
+  PYTHONUTF8: "1"
+
 jobs:
   unit-and-mock:
     runs-on: windows-latest
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.11", "3.12", "3.13"]
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -19,12 +22,29 @@ jobs:
           cache: pip
       - name: Install dependencies
         run: python -m pip install -r requirements.txt
-      - name: Run unit, retrieval, security and mock-wiring tests
-        env:
-          PYTHONUTF8: "1"
+      - name: Secret scan
+        run: python scripts/secret_scan.py
+      - name: Compile-check Python operational scripts
+        run: python -m py_compile scripts/backup.py scripts/restore.py scripts/pdownload.py scripts/ingest_local.py scripts/secret_scan.py
+      - name: PowerShell syntax check
+        shell: pwsh
+        run: |
+          $failed = $false
+          Get-ChildItem scripts -Filter *.ps1 | ForEach-Object {
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$null, [ref]$errors) | Out-Null
+            if ($errors.Count -gt 0) {
+              Write-Host "Syntax errors in $($_.Name):"
+              $errors | ForEach-Object { Write-Host $_.Message }
+              $failed = $true
+            }
+          }
+          if ($failed) { exit 1 }
+      - name: Run unit, retrieval, security, failure, evaluation and mock-wiring tests
+        # Integration tests need a live model + API and are skipped by this filter.
+        # Evaluation-framework tests use simulated HTTP only; live model evaluation
+        # is not run in CI.
         run: python -m pytest -m "not integration" -ra
       - name: Official DeepSeek-V3.2 encoding vectors
-        env:
-          PYTHONUTF8: "1"
         run: python test_encoding_dsv32.py
         working-directory: models/inference/official_dsv32

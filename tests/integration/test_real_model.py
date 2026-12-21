@@ -67,30 +67,41 @@ def test_real_chat_answers_directly():
 def test_real_chat_grounded_in_uploaded_document():
     filename = "aethroxis_real_model_fact.md"
     fact = "The Aethroxis relay codeword is ZEBRA-914."
-    up = requests.post(
-        _api("/api/v1/knowledge/upload"),
-        data={"domain": "cybersecurity"},
-        files={"file": (filename, fact.encode("utf-8"), "text/markdown")},
-        timeout=120,
-    )
-    assert up.status_code == 200, up.text
-    assert up.json()["status"] in ("indexed", "duplicate")
+    try:
+        up = requests.post(
+            _api("/api/v1/knowledge/upload"),
+            data={"domain": "cybersecurity"},
+            files={"file": (filename, fact.encode("utf-8"), "text/markdown")},
+            timeout=120,
+        )
+        assert up.status_code == 200, up.text
+        assert up.json()["status"] in ("indexed", "duplicate")
 
-    r = requests.post(
-        _api("/api/v1/chat"),
-        json={
-            "message": "What is the Aethroxis relay codeword?",
-            "domain": "cybersecurity",
-        },
-        timeout=180,
-    )
-    assert r.status_code == 200, r.text
-    data = r.json()
-    assert data["retrieval_performed"] is True
-    assert any(c["source"] == filename for c in data["citations"]), data["citations"]
-    assert data["domain"] == "cybersecurity"
-    print("\n[grounded answer]", data["answer"][:400])
-    print("[citations]", json.dumps(data["citations"], indent=2))
+        r = requests.post(
+            _api("/api/v1/chat"),
+            json={
+                "message": "What is the Aethroxis relay codeword?",
+                "domain": "cybersecurity",
+            },
+            timeout=180,
+        )
+        assert r.status_code == 200, r.text
+        data = r.json()
+        assert data["retrieval_performed"] is True
+        assert any(c["source"] == filename for c in data["citations"]), data["citations"]
+        assert data["domain"] == "cybersecurity"
+        print("\n[grounded answer]", data["answer"][:400])
+        print("[citations]", json.dumps(data["citations"], indent=2))
+    finally:
+        # Remove the synthetic test document (metadata + vectors + uploaded file)
+        # so repeated real-model runs do not pollute project knowledge.
+        try:
+            requests.delete(
+                _api(f"/api/v1/knowledge/documents/cybersecurity/{filename}"),
+                timeout=60,
+            )
+        except requests.RequestException:
+            pass
 
 
 def test_real_stream_returns_tokens():

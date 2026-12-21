@@ -21,14 +21,24 @@ class BrainError(Exception):
 
 
 class ModelError(BrainError):
-    """Exception for model-related errors."""
-    
+    """Exception for model-related errors.
+
+    ``retryable``/``accepted`` mirror ``ProviderError`` so callers (for example
+    the orchestration step retry loop) never retry a request that the backend
+    already accepted or rejected for a non-transient reason.
+    """
+
     def __init__(self, message: str, model_name: str = "", **kwargs: Any):
+        retryable = kwargs.pop("retryable", True)
+        accepted = kwargs.pop("accepted", False)
         super().__init__(
             message=f"Model error: {message}" + (f" for model: {model_name}" if model_name else ""),
-            error_code="MODEL_ERROR",
+            error_code=kwargs.pop("error_code", "MODEL_ERROR"),
+            details=kwargs.pop("details", None),
             **kwargs,
         )
+        self.accepted = bool(accepted)
+        self.retryable = bool(retryable) and not self.accepted
 
 
 class RetrievalError(BrainError):
@@ -79,3 +89,38 @@ class InsufficientContextError(BrainError):
                 "available_domains": available_domains or [],
             },
         )
+
+
+class StorageError(BrainError):
+    """Raised when the metadata database cannot complete an operation."""
+
+    def __init__(self, message: str, **kwargs: Any):
+        super().__init__(message=message, error_code="STORAGE_ERROR", **kwargs)
+
+
+class VectorStoreError(BrainError):
+    """Raised when the vector store cannot complete an operation."""
+
+    def __init__(self, message: str, **kwargs: Any):
+        super().__init__(message=message, error_code="VECTOR_STORE_ERROR", **kwargs)
+
+
+class EmbeddingError(BrainError):
+    """Raised when an embedding backend fails or returns an invalid vector."""
+
+    def __init__(self, message: str, **kwargs: Any):
+        super().__init__(message=message, error_code="EMBEDDING_ERROR", **kwargs)
+
+
+class DocumentParseError(BrainError):
+    """Raised when a document cannot be parsed or is empty/corrupt."""
+
+    def __init__(self, message: str, **kwargs: Any):
+        super().__init__(message=message, error_code="PARSE_ERROR", **kwargs)
+
+
+class ConversationNotFoundError(BrainError):
+    """Conversation does not exist or belongs to another tenant."""
+
+    def __init__(self, message: str = "conversation not found", **kwargs: Any):
+        super().__init__(message=message, error_code="CONVERSATION_NOT_FOUND", **kwargs)
