@@ -155,6 +155,35 @@ class Settings:
     planning_max_tokens: int = 280
     planning_timeout_seconds: float = 45.0
 
+    # --- Hugging Face integration ---
+    hf_token: str = ""                 # never logged or returned to clients
+    hf_mcp_url: str = "https://huggingface.co/mcp?login"
+    hf_mcp_anonymous_fallback: bool = True
+    hf_mcp_timeout_seconds: float = 30.0
+    hf_mcp_max_retries: int = 2
+    hf_mcp_connect_timeout_seconds: float = 10.0
+    hf_http_timeout_seconds: float = 30.0
+    hf_dataset_cache_dir: str = str(PROJECT_ROOT / "databases" / "hf" / "cache" / "datasets")
+    hf_model_cache_dir: str = str(PROJECT_ROOT / "databases" / "hf" / "cache" / "models")
+    hf_embedding_storage_dir: str = str(PROJECT_ROOT / "databases" / "hf" / "knowledge")
+    hf_ingestion_storage_dir: str = str(PROJECT_ROOT / "databases" / "hf" / "ingestion")
+    hf_training_storage_dir: str = str(PROJECT_ROOT / "databases" / "hf" / "training")
+    hf_logs_dir: str = str(PROJECT_ROOT / "databases" / "hf" / "logs")
+    training_enabled: bool = False
+    training_require_approval: bool = True
+    ingestion_streaming: bool = True
+    ingestion_max_records: int = 1000
+    ingestion_batch_size: int = 100
+    ingestion_max_field_chars: int = 20000
+    ingestion_max_record_bytes: int = 256 * 1024
+    ingestion_max_export_mb: int = 512
+    ingestion_max_memory_mb: int = 1024
+    hf_download_approval_mb: int = 500
+    hf_retrieval_top_k: int = 5
+    hf_min_vector_score: float = 0.05
+    hf_brain_enabled: bool = True
+    hf_brain_retrieval_auto: bool = True
+
     domains: tuple = ("coding", "code_editing", "cybersecurity")
 
     # ---------------- derived paths ----------------
@@ -292,6 +321,52 @@ class Settings:
         s.max_step_retries = _int("MAX_STEP_RETRIES", s.max_step_retries)
         s.planning_max_tokens = _int("PLANNING_MAX_TOKENS", s.planning_max_tokens)
         s.planning_timeout_seconds = _float("PLANNING_TIMEOUT_SECONDS", s.planning_timeout_seconds)
+        # Hugging Face integration (secrets are read from env only, never logged).
+        s.hf_token = (
+            os.getenv("HF_TOKEN", "")
+            or os.getenv("HUGGING_FACE_HUB_TOKEN", "")
+            or s.hf_token
+        ).strip()
+        s.hf_mcp_url = os.getenv("HF_MCP_URL", s.hf_mcp_url)
+        s.hf_mcp_anonymous_fallback = _bool("HF_MCP_ANONYMOUS_FALLBACK", s.hf_mcp_anonymous_fallback)
+        s.hf_mcp_timeout_seconds = _float("HF_MCP_TIMEOUT_SECONDS", s.hf_mcp_timeout_seconds)
+        s.hf_mcp_max_retries = _int("HF_MCP_MAX_RETRIES", s.hf_mcp_max_retries)
+        s.hf_mcp_connect_timeout_seconds = _float(
+            "HF_MCP_CONNECT_TIMEOUT_SECONDS", s.hf_mcp_connect_timeout_seconds
+        )
+        s.hf_http_timeout_seconds = _float("HF_HTTP_TIMEOUT_SECONDS", s.hf_http_timeout_seconds)
+        s.hf_dataset_cache_dir = os.getenv("HF_DATASET_CACHE_DIR", s.hf_dataset_cache_dir)
+        s.hf_model_cache_dir = os.getenv("HF_MODEL_CACHE_DIR", s.hf_model_cache_dir)
+        s.hf_embedding_storage_dir = os.getenv(
+            "HF_EMBEDDING_STORAGE_DIR", s.hf_embedding_storage_dir
+        )
+        s.hf_ingestion_storage_dir = os.getenv(
+            "HF_INGESTION_STORAGE_DIR", s.hf_ingestion_storage_dir
+        )
+        s.hf_training_storage_dir = os.getenv(
+            "HF_TRAINING_STORAGE_DIR", s.hf_training_storage_dir
+        )
+        s.hf_logs_dir = os.getenv("HF_LOGS_DIR", s.hf_logs_dir)
+        s.training_enabled = _bool("TRAINING_ENABLED", s.training_enabled)
+        s.training_require_approval = _bool(
+            "TRAINING_REQUIRE_APPROVAL", s.training_require_approval
+        )
+        s.ingestion_streaming = _bool("INGESTION_STREAMING", s.ingestion_streaming)
+        s.ingestion_max_records = _int("INGESTION_MAX_RECORDS", s.ingestion_max_records)
+        s.ingestion_batch_size = _int("INGESTION_BATCH_SIZE", s.ingestion_batch_size)
+        s.ingestion_max_field_chars = _int(
+            "INGESTION_MAX_FIELD_CHARS", s.ingestion_max_field_chars
+        )
+        s.ingestion_max_record_bytes = _int(
+            "INGESTION_MAX_RECORD_BYTES", s.ingestion_max_record_bytes
+        )
+        s.ingestion_max_export_mb = _int("INGESTION_MAX_EXPORT_MB", s.ingestion_max_export_mb)
+        s.ingestion_max_memory_mb = _int("INGESTION_MAX_MEMORY_MB", s.ingestion_max_memory_mb)
+        s.hf_download_approval_mb = _int("HF_DOWNLOAD_APPROVAL_MB", s.hf_download_approval_mb)
+        s.hf_retrieval_top_k = _int("HF_RETRIEVAL_TOP_K", s.hf_retrieval_top_k)
+        s.hf_min_vector_score = _float("HF_MIN_VECTOR_SCORE", s.hf_min_vector_score)
+        s.hf_brain_enabled = _bool("HF_BRAIN_ENABLED", s.hf_brain_enabled)
+        s.hf_brain_retrieval_auto = _bool("HF_BRAIN_RETRIEVAL_AUTO", s.hf_brain_retrieval_auto)
         return s
 
 

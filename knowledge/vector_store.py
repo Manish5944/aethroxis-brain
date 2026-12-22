@@ -26,6 +26,7 @@ from qdrant_client.models import (
     FieldCondition,
     Filter,
     FilterSelector,
+    MatchAny,
     MatchValue,
     PointIdsList,
     PointStruct,
@@ -170,8 +171,11 @@ class VectorStore:
 
     # ---------------- reads ----------------
     def search(self, domain: str, vector: List[float], limit: int = 24,
-               tenant: str = "default") -> List[Dict[str, Any]]:
+               tenant: str = "default",
+               payload_filters: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
         tenant_id = validate_tenant(tenant)
+        if payload_filters is not None and not isinstance(payload_filters, dict):
+            raise VectorStoreError("payload_filters must be a dict when provided")
         if not isinstance(vector, (list, tuple)) or len(vector) != self.dim:
             raise VectorStoreError(
                 f"query vector dimension mismatch: expected {self.dim}, got "
@@ -193,10 +197,31 @@ class VectorStore:
                         f"collection {name} has dimension {size} but the query vector has "
                         f"dimension {len(vector)}; reindex the domain to rebuild it"
                     )
-                domain_filter = Filter(must=[
+                must_conditions = [
                     FieldCondition(key="domain", match=MatchValue(value=domain)),
                     FieldCondition(key="tenant_id", match=MatchValue(value=tenant_id)),
-                ])
+                ]
+                # Optional caller-supplied payload filters (e.g. HF dataset/split)
+                # are added as mandatory AND conditions; domain/tenant isolation
+                # can never be overridden by them.
+                for key, value in sorted((payload_filters or {}).items()):
+                    if value is None:
+                        continue
+                    key_s = str(key)
+                    if not key_s or len(key_s) > 80:
+                        raise VectorStoreError("invalid payload filter key")
+                    if isinstance(value, (list, tuple, set)):
+                        vals = [v for v in value if v is not None]
+                        if not vals:
+                            continue
+                        must_conditions.append(
+                            FieldCondition(key=key_s, match=MatchAny(any=list(vals)))
+                        )
+                    else:
+                        must_conditions.append(
+                            FieldCondition(key=key_s, match=MatchValue(value=value))
+                        )
+                domain_filter = Filter(must=must_conditions)
                 try:
                     res = self.client.query_points(
                         collection_name=name,

@@ -49,6 +49,26 @@ logger = logging.getLogger(__name__)
 Emit = Callable[[Dict[str, Any]], Awaitable[None]]
 DomainSelector = Callable[[str, Optional[str]], Optional[str]]
 _CITATION_RE = re.compile(r"\[S(\d+)\]")
+_HF_CITATION_RE = re.compile(r"[ \t]*\[HF(\d+)\]")
+
+
+def sanitize_hf_markers(text: str, n_refs: int) -> Tuple[str, int]:
+    """Strip [HF#] markers that do not refer to a real Hugging Face reference."""
+    removed = 0
+
+    def repl(match: "re.Match[str]") -> str:
+        nonlocal removed
+        idx = int(match.group(1))
+        if 1 <= idx <= n_refs:
+            return match.group(0)
+        removed += 1
+        return ""
+
+    out = _HF_CITATION_RE.sub(repl, text or "")
+    if removed:
+        out = re.sub(r"[ \t]+([.,;:!?])", r"\1", out)
+        out = re.sub(r"[ \t]{2,}", " ", out)
+    return out.strip(), removed
 
 
 def select_cited_citations(
@@ -89,6 +109,8 @@ class OrchestrationResult:
     validation: Dict[str, Any] = field(default_factory=dict)
     warnings: List[str] = field(default_factory=list)
     degraded: bool = False
+    hf_meta: Dict[str, Any] = field(default_factory=dict)
+    hf_context: str = ""
 
     def retrieval_summary(self) -> Dict[str, Any]:
         attempted = [r for r in self.retrieval_records if r.get("attempted")]
@@ -213,6 +235,7 @@ class ReasoningOrchestrator:
         citations: List[Dict[str, Any]],
         note_domain: Optional[str],
         retrieval_records: List[Dict[str, Any]],
+        hf_n_refs: Optional[int] = None,
     ) -> Tuple[str, Dict[str, Any], List[str]]:
         validation = validate_answer(raw_text, len(citations))
         warnings: List[str] = []
@@ -225,11 +248,17 @@ class ReasoningOrchestrator:
                 "The model backend returned an empty or unusable answer."
             )
         answer_text = validation.cleaned_text
+        hf_removed = 0
+        if hf_n_refs is not None:
+            answer_text, hf_removed = sanitize_hf_markers(answer_text, hf_n_refs)
         if validation.fabricated_citations:
             warnings.append("fabricated_citations_removed")
+        if hf_removed:
+            warnings.append("fabricated_hf_citations_removed")
         if validation.loop_trimmed:
             warnings.append("repetition_loop_trimmed")
         failed = [r for r in retrieval_records if r.get("status") == "error"]
+        hf_grounded = bool(hf_n_refs and re.search(r"\[HF\d+\]", answer_text))
         if not citations:
             if failed:
                 domains = sorted({r.get("domain") or "requested" for r in failed})
@@ -238,16 +267,19 @@ class ReasoningOrchestrator:
                     f"{', '.join(domains)} domain, so this answer is not grounded in "
                     "your dataset._"
                 )
-            elif note_domain:
+            elif note_domain and not hf_grounded:
                 note = uncertainty_note(False, note_domain)
                 if note:
                     answer_text = f"{answer_text}\n\n_Note: {note}_"
-        return answer_text, validation.to_dict() if hasattr(validation, "to_dict") else {
+        out_validation = validation.to_dict() if hasattr(validation, "to_dict") else {
             "ok": validation.ok,
             "issues": list(validation.issues),
             "fabricated_citations_removed": validation.fabricated_citations,
             "loop_trimmed": validation.loop_trimmed,
-        }, warnings
+        }
+        if hf_n_refs is not None:
+            out_validation["hf_fabricated_citations_removed"] = hf_removed
+        return answer_text, out_validation, warnings
 
     def _reasoning_summary(
         self,
@@ -262,8 +294,11 @@ class ReasoningOrchestrator:
         validation: Dict[str, Any],
         steps: List[Dict[str, Any]],
         memory_used: bool,
+        hf_meta: Optional[Dict[str, Any]] = None,
     ) -> str:
         parts: List[str] = []
+        hf_used = bool(hf_meta and hf_meta.get("used"))
+        hf_refs = len(hf_meta.get("refs") or []) if hf_used else 0
         if citations:
             dom_label = ", ".join(domains_used) if domains_used else "knowledge"
             step_note = f" across {len(steps)} step(s)" if len(steps) > 1 else ""
@@ -271,6 +306,17 @@ class ReasoningOrchestrator:
                 f"Retrieved {n_chunks} chunks from the {dom_label} domain"
                 f"{'s' if len(domains_used) > 1 else ''} and grounded the answer in "
                 f"{len(citations)} source(s){step_note} ({model_name})."
+            )
+            if hf_used:
+                parts.append(
+                    f"Also used {hf_refs} Hugging Face reference(s) from "
+                    f"{', '.join(hf_meta.get('modules') or [])} ({model_name})."
+                )
+        elif hf_used:
+            parts.append(
+                f"Used {hf_refs} Hugging Face reference(s) from "
+                f"{', '.join(hf_meta.get('modules') or [])} ({model_name}); "
+                "no private knowledge-base matches were used."
             )
         else:
             parts.append(
@@ -335,7 +381,12 @@ class ReasoningOrchestrator:
         stream: bool,
         make_meta: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]],
         tenant: str = "default",
+        hf_context: str = "",
+        hf_meta: Optional[Dict[str, Any]] = None,
     ) -> OrchestrationResult:
+        hf_meta = dict(hf_meta or {})
+        hf_n_refs = len(hf_meta.get("refs") or []) if hf_meta else 0
+        hf_used = bool(hf_meta.get("used") and hf_n_refs > 0)
         retrieval = None
         attempted = bool(use_retrieval and sub_domain and self.retriever is not None)
         if attempted:
@@ -356,7 +407,8 @@ class ReasoningOrchestrator:
 
         system = self._system_prompt(profile, memory_context, summary)
         context = retrieval.context if retrieval else ""
-        messages = build_messages(system, history, question, context, domain=sub_domain)
+        messages = build_messages(system, history, question, context, domain=sub_domain,
+                                  hf_context=hf_context)
         request = GenerationRequest(
             messages=messages,
             config=profile.generation_config(),
@@ -396,8 +448,12 @@ class ReasoningOrchestrator:
             usage = response.usage or {}
 
         answer_text, validation, warnings = self._finalize_answer(
-            raw_text, citations, sub_domain, retrieval_records
+            raw_text, citations, sub_domain, retrieval_records,
+            hf_n_refs=hf_n_refs if hf_meta else None,
         )
+        if hf_meta.get("errors"):
+            validation["hf_errors"] = list(hf_meta["errors"])[:5]
+            validation["hf_used"] = hf_used
         citations = select_cited_citations(answer_text, citations)
         validation["steps_attempted"] = 1
 
@@ -429,12 +485,14 @@ class ReasoningOrchestrator:
             validation=validation,
             steps=steps,
             memory_used=bool(memory_context),
+            hf_meta=hf_meta,
         )
         degraded = bool(
             record.get("degraded")
             or record.get("status") in ("degraded", "error")
             or warnings
             or validation.get("issues")
+            or hf_meta.get("errors")
         )
         return OrchestrationResult(
             answer=answer_text,
@@ -451,6 +509,8 @@ class ReasoningOrchestrator:
             validation=validation,
             warnings=warnings,
             degraded=degraded,
+            hf_meta=hf_meta,
+            hf_context=hf_context,
         )
 
     # ------------------------------------------------------------------ multi-step
@@ -470,7 +530,12 @@ class ReasoningOrchestrator:
         stream: bool,
         make_meta: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]],
         tenant: str = "default",
+        hf_context: str = "",
+        hf_meta: Optional[Dict[str, Any]] = None,
     ) -> OrchestrationResult:
+        hf_meta = dict(hf_meta or {})
+        hf_n_refs = len(hf_meta.get("refs") or []) if hf_meta else 0
+        hf_used = bool(hf_meta.get("used") and hf_n_refs > 0)
         retrieval_records: List[Dict[str, Any]] = []
         evidence: List[Dict[str, Any]] = []  # chunk dicts + "_domain"
         evidence_ids: Dict[str, int] = {}
@@ -507,7 +572,10 @@ class ReasoningOrchestrator:
                 "say so.\n\n" + step_system_base
             )
             step_context = retrieval.context if retrieval else ""
-            step_messages = build_messages(step_system, [], sub.instruction, step_context, domain=sub_domain)
+            step_messages = build_messages(
+                step_system, [], sub.instruction, step_context, domain=sub_domain,
+                hf_context=hf_context,
+            )
             step_request = GenerationRequest(
                 messages=step_messages, config=step_config, stream=False
             )
@@ -643,7 +711,7 @@ class ReasoningOrchestrator:
 
         messages = build_messages(
             synthesis_system, history, question, global_context,
-            domain=explicit_domain,
+            domain=explicit_domain, hf_context=hf_context,
         )
         request = GenerationRequest(
             messages=messages,
@@ -685,7 +753,8 @@ class ReasoningOrchestrator:
         fallback_used = False
         try:
             answer_text, validation, warnings = self._finalize_answer(
-                raw_text, citations, note_domain, retrieval_records
+                raw_text, citations, note_domain, retrieval_records,
+                hf_n_refs=hf_n_refs if hf_meta else None,
             )
         except ModelError:
             # Synthesis returned nothing usable: use the step findings honestly.
@@ -693,13 +762,17 @@ class ReasoningOrchestrator:
                 raise
             joined = "\n\n".join(step_outputs)
             answer_text, validation, warnings = self._finalize_answer(
-                joined, citations, note_domain, retrieval_records
+                joined, citations, note_domain, retrieval_records,
+                hf_n_refs=hf_n_refs if hf_meta else None,
             )
             validation["issues"] = list(validation.get("issues") or []) + [
                 "synthesis_empty_used_step_findings"
             ]
             warnings.append("synthesis_empty_used_step_findings")
             fallback_used = True
+        if hf_meta.get("errors"):
+            validation["hf_errors"] = list(hf_meta["errors"])[:5]
+            validation["hf_used"] = hf_used
 
         validation["contradictions"] = contradictions
         validation["missing_information"] = missing_information
@@ -723,6 +796,7 @@ class ReasoningOrchestrator:
             validation=validation,
             steps=steps,
             memory_used=bool(memory_context),
+            hf_meta=hf_meta,
         )
         all_warnings = list(warnings)
         for rec in retrieval_records:
@@ -737,6 +811,7 @@ class ReasoningOrchestrator:
             or contradictions
             or missing_information
             or validation.get("issues")
+            or hf_meta.get("errors")
         )
         return OrchestrationResult(
             answer=answer_text,
@@ -753,6 +828,8 @@ class ReasoningOrchestrator:
             validation=validation,
             warnings=all_warnings,
             degraded=degraded,
+            hf_meta=hf_meta,
+            hf_context=hf_context,
         )
 
     # ------------------------------------------------------------------ entry point
@@ -772,6 +849,8 @@ class ReasoningOrchestrator:
         stream: bool = False,
         make_meta: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
         tenant: str = "default",
+        hf_context: str = "",
+        hf_meta: Optional[Dict[str, Any]] = None,
     ) -> OrchestrationResult:
         from models.registry.profiles import get_profile
 
@@ -828,6 +907,8 @@ class ReasoningOrchestrator:
                 stream=stream,
                 make_meta=make_meta,
                 tenant=tenant,
+                hf_context=hf_context,
+                hf_meta=hf_meta,
             )
 
         return await self._run_multi(
@@ -844,4 +925,6 @@ class ReasoningOrchestrator:
             stream=stream,
             make_meta=make_meta,
             tenant=tenant,
+            hf_context=hf_context,
+            hf_meta=hf_meta,
         )

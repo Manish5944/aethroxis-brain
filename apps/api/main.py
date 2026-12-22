@@ -129,9 +129,66 @@ class Runtime:
             rerank_alpha=settings.rerank_alpha,
         )
         self.memory = MemoryManager(settings)
+        # Real Hugging Face integration, built inside the existing Runtime and
+        # reusing the existing embedder + shared vector store. Construction is
+        # offline/fast: MCP connects only on an explicit request.
+        self.hf_manager = None
+        self.hf_error: Optional[str] = None
+        try:
+            from hf_integration import create_hf_manager
+
+            self.hf_manager = create_hf_manager(
+                settings, embedder=self.embedder, vectors=self.vectors
+            )
+        except Exception as exc:  # noqa: BLE001
+            self.hf_error = f"{type(exc).__name__}: {exc}"[:400]
+            logger.warning("Hugging Face integration unavailable: %s", self.hf_error)
         self.engine = ConversationEngine(
-            self.router, self.retriever, self.metadata, settings, memory=self.memory
+            self.router, self.retriever, self.metadata, settings, memory=self.memory,
+            hf_manager=self.hf_manager,
         )
+
+    def hf_health_summary(self) -> Dict[str, Any]:
+        if self.hf_manager is None:
+            return {
+                "enabled": False, "status": "unavailable",
+                "error": getattr(self, "hf_error", "not constructed"),
+            }
+        try:
+            status = self.hf_manager.get_status()
+            mcp = status.get("mcp") or {}
+            systems = {
+                name: {
+                    "initialized": bool(info.get("initialized")),
+                    "last_error": info.get("last_error"),
+                }
+                for name, info in (status.get("systems") or {}).items()
+                if isinstance(info, dict)
+            }
+            summary = status.get("summary") or {}
+            return {
+                "enabled": True,
+                "status": status.get("status"),
+                "mcp": {
+                    "connected": bool(mcp.get("connected")),
+                    "protocol_connected": bool(mcp.get("protocol_connected")),
+                    "tools_discovered": bool(mcp.get("tools_discovered")),
+                    "tool_count": int(mcp.get("tool_count") or 0),
+                    "auth_mode": mcp.get("auth_mode"),
+                    "endpoint": mcp.get("endpoint"),
+                    "anonymous_fallback": bool(mcp.get("anonymous_fallback")),
+                },
+                "systems": systems,
+                "last_sync_at": status.get("last_sync_at"),
+                "last_error": status.get("last_error"),
+                "ingestions": len(summary.get("ingestions") or []),
+                "indexed_datasets": len(summary.get("indexed_datasets") or []),
+                "training_jobs": len(summary.get("training_jobs") or []),
+                "training_enabled": bool(summary.get("training_enabled")),
+            }
+        except Exception as exc:  # noqa: BLE001
+            return {"enabled": True, "status": "error",
+                    "error": f"{type(exc).__name__}: {str(exc)[:200]}"}
 
     async def model_health(self) -> Dict[str, Any]:
         try:
@@ -143,9 +200,16 @@ class Runtime:
 
     def close(self) -> None:
         try:
-            self.vectors.close()
+            if getattr(self, "hf_manager", None) is not None:
+                try:
+                    self.hf_manager.shutdown()
+                except Exception:  # noqa: BLE001
+                    logger.warning("Hugging Face manager shutdown failed", exc_info=True)
         finally:
-            self.metadata.close()
+            try:
+                self.vectors.close()
+            finally:
+                self.metadata.close()
 
 
 runtime: Optional[Runtime] = None
@@ -641,6 +705,7 @@ async def health() -> Dict[str, Any]:
             "warnings": settings.security_warnings(),
             "errors": settings.security_errors(),
         },
+        "hf": runtime.hf_health_summary(),
     }
 
 
@@ -766,6 +831,215 @@ async def chat_stream(body: ChatRequest, identity: Identity = Depends(guard)) ->
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+# --------------------------------------------------------------------------
+# Hugging Face integration (tenant-scoped where data is tenant-scoped)
+# --------------------------------------------------------------------------
+class HFExecuteRequest(BaseModel):
+    system: str = Field(min_length=1, max_length=80)
+    action: str = Field(min_length=1, max_length=80)
+    params: Dict[str, Any] = Field(default_factory=dict)
+
+
+class HFMCPCallRequest(BaseModel):
+    tool_name: str = Field(min_length=1, max_length=128)
+    arguments: Dict[str, Any] = Field(default_factory=dict)
+    timeout: Optional[float] = Field(default=None, ge=0.1, le=300)
+
+
+def _get_hf(rt: Runtime):
+    manager = getattr(rt, "hf_manager", None)
+    if manager is None:
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "Hugging Face integration is unavailable: "
+                f"{getattr(rt, 'hf_error', 'not configured')}"
+            ),
+        )
+    return manager
+
+
+@app.get("/api/v1/hf/status")
+async def hf_status(identity: Identity = Depends(guard)) -> Dict[str, Any]:
+    rt = get_runtime()
+    manager = _get_hf(rt)
+    return await asyncio.to_thread(manager.get_status, tenant=identity.tenant)
+
+
+@app.get("/api/v1/hf/systems")
+async def hf_systems(identity: Identity = Depends(guard)) -> Dict[str, Any]:
+    rt = get_runtime()
+    manager = _get_hf(rt)
+    return {
+        "systems": manager.registry.describe(),
+        "count": len(manager.registry),
+        "required": list(manager.registry.names()),
+    }
+
+
+@app.get("/api/v1/hf/health")
+async def hf_health(
+    probe: bool = False, identity: Identity = Depends(guard)
+) -> Dict[str, Any]:
+    rt = get_runtime()
+    manager = _get_hf(rt)
+    return await asyncio.to_thread(manager.health_check, probe)
+
+
+@app.post("/api/v1/hf/mcp/connect")
+async def hf_mcp_connect(
+    force: bool = False, identity: Identity = Depends(guard)
+) -> Dict[str, Any]:
+    rt = get_runtime()
+    manager = _get_hf(rt)
+    result = await asyncio.to_thread(manager.connect_mcp, force)
+    audit("hf_mcp_connect", ok=bool(result.get("ok")),
+          connected=bool(result.get("connected")),
+          tools_discovered=bool(result.get("tools_discovered")),
+          tenant=identity.tenant)
+    return result
+
+
+@app.get("/api/v1/hf/mcp/status")
+async def hf_mcp_status(identity: Identity = Depends(guard)) -> Dict[str, Any]:
+    rt = get_runtime()
+    manager = _get_hf(rt)
+    return manager.mcp_status()
+
+
+@app.get("/api/v1/hf/mcp/tools")
+async def hf_mcp_tools(
+    include_schema: bool = True, identity: Identity = Depends(guard)
+) -> Dict[str, Any]:
+    rt = get_runtime()
+    manager = _get_hf(rt)
+    return manager.mcp_tools(include_schema=include_schema)
+
+
+@app.post("/api/v1/hf/mcp/call")
+async def hf_mcp_call(
+    body: HFMCPCallRequest, identity: Identity = Depends(guard)
+) -> Dict[str, Any]:
+    rt = get_runtime()
+    manager = _get_hf(rt)
+    result = await asyncio.to_thread(
+        manager.call_mcp_tool, body.tool_name, body.arguments, timeout=body.timeout
+    )
+    audit("hf_mcp_call", tool=body.tool_name, ok=bool(result.get("ok")),
+          tenant=identity.tenant)
+    return result
+
+
+@app.post("/api/v1/hf/execute")
+async def hf_execute(
+    body: HFExecuteRequest, identity: Identity = Depends(guard)
+) -> Dict[str, Any]:
+    rt = get_runtime()
+    manager = _get_hf(rt)
+    result = await asyncio.to_thread(
+        manager.execute, body.system, body.action, body.params, tenant=identity.tenant
+    )
+    audit("hf_execute", system=body.system, action=body.action,
+          ok=bool(result.get("ok")), status=result.get("status"),
+          tenant=identity.tenant)
+    return result
+
+
+@app.get("/api/v1/hf/ingestions")
+async def hf_ingestions(
+    limit: int = Query(default=20, ge=1, le=100),
+    identity: Identity = Depends(guard),
+) -> Dict[str, Any]:
+    rt = get_runtime()
+    manager = _get_hf(rt)
+    return await asyncio.to_thread(
+        manager.execute, "HF_DATASET_INGESTION", "list_ingestions", {"limit": limit}
+    )
+
+
+@app.get("/api/v1/hf/indexing")
+async def hf_indexing(identity: Identity = Depends(guard)) -> Dict[str, Any]:
+    rt = get_runtime()
+    manager = _get_hf(rt)
+    return await asyncio.to_thread(
+        manager.execute, "HF_KNOWLEDGE_RETRIEVAL", "get_indexed_datasets", {},
+        tenant=identity.tenant,
+    )
+
+
+@app.get("/api/v1/hf/training")
+async def hf_training(
+    limit: int = Query(default=20, ge=1, le=100),
+    identity: Identity = Depends(guard),
+) -> Dict[str, Any]:
+    rt = get_runtime()
+    manager = _get_hf(rt)
+    return await asyncio.to_thread(
+        manager.execute, "HF_TRAINING_PIPELINE", "list_training_jobs", {"limit": limit}
+    )
+
+
+@app.get("/api/v1/hf/logs")
+async def hf_logs(
+    limit: int = Query(default=100, ge=1, le=500),
+    identity: Identity = Depends(guard),
+) -> Dict[str, Any]:
+    rt = get_runtime()
+    manager = _get_hf(rt)
+    logs = manager.recent_logs(limit)
+    return {"ok": True, "logs": logs, "count": len(logs)}
+
+
+@app.get("/api/v1/hf/tasks")
+async def hf_list_tasks(
+    limit: int = Query(default=50, ge=1, le=200),
+    identity: Identity = Depends(guard),
+) -> Dict[str, Any]:
+    rt = get_runtime()
+    manager = _get_hf(rt)
+    return await asyncio.to_thread(manager.list_tasks, tenant=identity.tenant, limit=limit)
+
+
+@app.post("/api/v1/hf/tasks")
+async def hf_submit_task(
+    body: HFExecuteRequest, identity: Identity = Depends(guard)
+) -> Dict[str, Any]:
+    rt = get_runtime()
+    manager = _get_hf(rt)
+    result = await asyncio.to_thread(
+        manager.submit_task, body.system, body.action, body.params,
+        tenant=identity.tenant,
+    )
+    audit("hf_task_submitted", system=body.system, action=body.action,
+          ok=bool(result.get("ok")), task_id=result.get("task_id"),
+          tenant=identity.tenant)
+    return result
+
+
+@app.get("/api/v1/hf/tasks/{task_id}")
+async def hf_get_task(task_id: str, identity: Identity = Depends(guard)) -> Dict[str, Any]:
+    rt = get_runtime()
+    manager = _get_hf(rt)
+    result = await asyncio.to_thread(manager.get_task, task_id, tenant=identity.tenant)
+    if not result.get("ok"):
+        raise HTTPException(status_code=404, detail=result.get("error") or "task not found")
+    return result
+
+
+@app.post("/api/v1/hf/tasks/{task_id}/cancel")
+async def hf_cancel_task(
+    task_id: str, identity: Identity = Depends(guard)
+) -> Dict[str, Any]:
+    rt = get_runtime()
+    manager = _get_hf(rt)
+    result = await asyncio.to_thread(manager.cancel_task, task_id, tenant=identity.tenant)
+    if not result.get("ok"):
+        raise HTTPException(status_code=404, detail=result.get("error") or "task not found")
+    audit("hf_task_cancelled", task_id=task_id, status=result.get("status"),
+          tenant=identity.tenant)
+    return result
 
 
 # --------------------------------------------------------------------------

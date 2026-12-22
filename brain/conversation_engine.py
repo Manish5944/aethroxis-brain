@@ -48,7 +48,8 @@ DOMAIN_KEYWORDS = {
 
 class ConversationEngine:
     def __init__(self, router: ModelRouter, retriever: Retriever,
-                 metadata: MetadataStore, settings, memory: Optional[MemoryManager] = None):
+                 metadata: MetadataStore, settings, memory: Optional[MemoryManager] = None,
+                 hf_manager: Any = None):
         self._router = router
         self.retriever = retriever
         self.metadata = metadata
@@ -56,6 +57,16 @@ class ConversationEngine:
         self.memory = memory or MemoryManager(settings)
         self.orchestrator = ReasoningOrchestrator(router, settings, retriever)
         self.reasoning = ReasoningEngine(router=router, settings=settings, retriever=retriever)
+        self.hf_manager = hf_manager
+        self.hf_bridge = None
+        if hf_manager is not None:
+            try:
+                from hf_integration.brain_bridge import HFBrainBridge
+
+                self.hf_bridge = HFBrainBridge(settings, hf_manager)
+            except Exception:  # noqa: BLE001
+                logger.warning("Hugging Face bridge unavailable", exc_info=True)
+                self.hf_bridge = None
 
     # Tests swap ``engine.router`` after Runtime construction; keep the
     # orchestrator and reasoning facade pointed at the same router.
@@ -176,6 +187,46 @@ class ConversationEngine:
             working = None
         memory_context = self._memory_block(tenant_id, effective_project, conv, working)
 
+        # Hugging Face is optional and invoked only for HF-relevant questions.
+        hf_context = ""
+        hf_meta: Dict[str, Any] = {}
+        if self.hf_bridge is not None:
+            try:
+                hf_result = await asyncio.to_thread(
+                    self.hf_bridge.prepare, question, tenant=tenant_id
+                )
+                if isinstance(hf_result, dict):
+                    hf_context = str(hf_result.get("context") or "")
+                    hf_meta = dict(hf_result.get("meta") or {})
+            except Exception:  # noqa: BLE001
+                logger.warning("Hugging Face bridge failed", exc_info=True)
+                hf_meta = {
+                    "used": False,
+                    "modules": [],
+                    "refs": [],
+                    "errors": ["HF bridge failed before producing a result"],
+                    "live_discovery": False,
+                    "indexed_retrieval": False,
+                }
+
+        def _hf_meta_view() -> Dict[str, Any]:
+            if not hf_meta:
+                return {
+                    "used": False, "modules": [], "refs": [], "errors": [],
+                    "live_discovery": False, "indexed_retrieval": False,
+                }
+            return {
+                "used": bool(hf_meta.get("used")),
+                "modules": list(hf_meta.get("modules") or []),
+                "refs": list(hf_meta.get("refs") or []),
+                "errors": list(hf_meta.get("errors") or []),
+                "warnings": list(hf_meta.get("warnings") or []),
+                "live_discovery": bool(hf_meta.get("live_discovery")),
+                "indexed_retrieval": bool(hf_meta.get("indexed_retrieval")),
+                "data_only": True,
+                "untrusted": True,
+            }
+
         def make_meta(fields: Dict[str, Any]) -> Dict[str, Any]:
             return {
                 "type": "meta",
@@ -186,6 +237,7 @@ class ConversationEngine:
                 "retrieval": fields.get("retrieval"),
                 "profile": prof.name,
                 "provider": provider or None,
+                "hf": _hf_meta_view(),
             }
 
         result = await self.orchestrator.run(
@@ -202,6 +254,8 @@ class ConversationEngine:
             stream=stream,
             make_meta=make_meta,
             tenant=tenant_id,
+            hf_context=hf_context,
+            hf_meta=hf_meta,
         )
 
         # Persist the exchange only after a successful generation.
@@ -243,6 +297,7 @@ class ConversationEngine:
             "validation": result.validation,
             "warnings": result.warnings,
             "degraded": result.degraded,
+            "hf": _hf_meta_view(),
         }
 
     # ---------------- non-streaming ----------------
@@ -332,6 +387,10 @@ class ConversationEngine:
                         "steps": payload["steps"],
                         "warnings": payload["warnings"],
                         "degraded": payload["degraded"],
+                        "hf": payload.get("hf") or {
+                            "used": False, "modules": [], "refs": [], "errors": [],
+                            "live_discovery": False, "indexed_retrieval": False,
+                        },
                     }
         finally:
             if not task.done():
